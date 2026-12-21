@@ -279,7 +279,8 @@ console.log('unknown status:', unknown.status)
 
 console.log('\n== folder template change keeps old entries ==')
 const updateRes = { writableEnded: false, writeHead(s) { this.status = s }, end(p) { this.payload = p } }
-const updateBody = JSON.stringify({ id: overview.body.folders[0].id, sections: [{ id: 's1', name: '新板块' }] })
+const learningFolder = overview.body.folders.find(folder => folder.name === '学习')
+const updateBody = JSON.stringify({ id: learningFolder.id, sections: [{ id: 's1', name: '新板块' }] })
 const updateReq = {
   method: 'POST',
   url: '/api/dsh-daily-review/folders/update',

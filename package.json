@@ -1,7 +1,6 @@
 {
   "name": "dsh-daily-review",
-  "version": "1.4.1",
-  "private": true,
+  "version": "2.1.0",
   "type": "module",
   "description": "Local-first daily review (日精进) archive for DeepSeek Harness: folders with per-folder section templates, date navigation, search, and agent tools over plain Markdown files.",
   "main": "index.js",
@@ -14,7 +13,9 @@
   },
   "files": [
     "index.js",
+    "ai.js",
     "client.js",
+    "guide.md",
     "cordis.patch.yml",
     "locale/*.json",
     "icon.svg",
@@ -38,7 +39,8 @@
     }
   },
   "engines": {
-    "node": ">=18"
+    "node": ">=18",
+    "dsh": ">=0.1.7-rc.2 <1.0.0"
   },
   "license": "MIT",
   "repository": {

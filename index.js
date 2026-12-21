@@ -23,6 +23,7 @@ import { spawn } from 'node:child_process'
 import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
+import { createAiService, fallbackSummary, fallbackAltSummary, fallbackTopicTags, summaryPieces } from './ai.js'
 
 /** Hidden metadata directory inside the archive root. */
 const META_DIR = '.daily-review'
@@ -42,8 +43,16 @@ const API_BASE = '/api/dsh-daily-review'
 /** Request paths hang off API_BASE with one separating slash. */
 const API_PREFIX = `${API_BASE}/`
 
-/** Sections a brand-new folder's template starts with. */
-const DEFAULT_SECTIONS = ['今日要点', '今日收获', '明日计划', '待办']
+/** Sections a brand-new folder's template starts with (大众版默认模板). */
+const DEFAULT_SECTIONS = ['今天怎么样', '今天发生了什么', '值得记住的', '明天先做什么', '待办']
+
+/** Built-in guide folder. Existing archives get it once through a non-destructive migration. */
+const GUIDE_FOLDER_ID = 'f_builtin_guide'
+const GUIDE_FOLDER_NAME = '使用指南'
+const GUIDE_COLOR = '#C98A4B'
+const GUIDE_TITLE = '日精进使用指南'
+const GUIDE_SUMMARY = '先读这一篇：每天怎么用、编辑器每个按钮做什么、AI 摘要和话题怎么用、待办怎么顺延、数据保存在哪里。'
+const GUIDE_SOURCE = path.join(path.dirname(fileURLToPath(import.meta.url)), 'guide.md')
 
 /** Folders created on first launch when nothing exists yet. */
 const PRESET_FOLDERS = ['学习', '工作', '生活', '总结']
@@ -229,6 +238,11 @@ function serializeFrontmatter(record) {
     lines.push('sections:')
     for (const section of sections) lines.push(`  - ${quoteScalar(section)}`)
   }
+  if (typeof record.summary === 'string' && record.summary.trim() !== '') {
+    lines.push(`summary: ${quoteScalar(record.summary.trim())}`)
+    lines.push(`summary_source: ${quoteScalar(record.summarySource || 'ai')}`)
+    if (typeof record.summaryUpdated === 'string' && record.summaryUpdated !== '') lines.push(`summary_updated: ${quoteScalar(record.summaryUpdated)}`)
+  }
   lines.push(`created: ${record.created}`, `updated: ${record.updated}`, '---', '')
   return lines.join('\n')
 }
@@ -271,6 +285,110 @@ function wordCount(body) {
   return String(body ?? '').replace(/\s+/g, '').length
 }
 
+/**
+ * Tags are plain `@话题` text at a word boundary. Inline code and fenced code
+ * are examples, not real tags, so they are removed before matching.
+ */
+function tagsFromBody(body) {
+  const source = String(body ?? '')
+    .replace(/```[\s\S]*?```/g, ' ')
+    .replace(/`[^`\n]*`/g, ' ')
+  const re = /(^|[\s，。；：、！？（）()【】「」『』《》“”‘’"'·—>])@([\p{L}\p{N}_-]{1,24})/gu
+  const out = []
+  let match
+  while ((match = re.exec(source)) !== null) {
+    const name = match[2]
+    if (name && !out.includes(name)) out.push(name)
+  }
+  return out
+}
+
+const STANDALONE_TAG_LINE = /^[ \t]*@[\p{L}\p{N}_-]{1,24}(?:[ \t]+@[\p{L}\p{N}_-]{1,24})*[ \t]*$/u
+
+/** Tags written by the old auto-tagger on their own line(s); safe to replace during topic cleanup. */
+function standaloneTagsFromBody(body) {
+  const out = []
+  let inFence = false
+  for (const line of String(body ?? '').replace(/\r\n/g, '\n').split('\n')) {
+    if (/^\s*```/.test(line)) { inFence = !inFence; continue }
+    if (inFence || !STANDALONE_TAG_LINE.test(line)) continue
+    for (const tag of tagsFromBody(line)) if (!out.includes(tag)) out.push(tag)
+  }
+  return out
+}
+
+function removeStandaloneTagLines(body) {
+  const lines = String(body ?? '').replace(/\r\n/g, '\n').split('\n')
+  const out = []
+  let inFence = false
+  for (const line of lines) {
+    if (/^\s*```/.test(line)) { inFence = !inFence; out.push(line); continue }
+    if (!inFence && STANDALONE_TAG_LINE.test(line)) continue
+    out.push(line)
+  }
+  return out.join('\n').replace(/[ \t]+$/gm, '').replace(/\n{3,}/g, '\n\n').replace(/\s+$/, '') + '\n'
+}
+
+function inlineTagsFromBody(body) {
+  return tagsFromBody(removeStandaloneTagLines(body))
+}
+
+/** Content-only fingerprint: checkbox state and tag-only lines do not trigger a new AI summary. */
+function summaryFingerprint(body) {
+  return String(body ?? '')
+    .replace(/\r\n/g, '\n')
+    .replace(/^[ ]*[-+*][ ]+\[[xX]\][ ]+/gm, '- [ ] ')
+    .replace(/^[ ]*[-+*][ ]+\[ \][ ]+/gm, '- [ ] ')
+    .replace(/^[ \t]*@[\p{L}\p{N}_-]+(?:[ \t]+@[\p{L}\p{N}_-]+)*[ \t]*$/gm, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+}
+
+/** Small deterministic extractive summary for the built-in guide only. */
+function guideFallbackSummary(body) {
+  return fallbackSummary(body)
+}
+
+function summarizeForDisk(body) {
+  const pieces = summaryPieces(body)
+  return pieces.length > 0 ? pieces.join(' ') : String(body ?? '').trim().slice(0, 120)
+}
+
+function hashString(text) {
+  let hash = 2166136261
+  for (let index = 0; index < text.length; index += 1) {
+    hash ^= text.charCodeAt(index)
+    hash = Math.imul(hash, 16777619)
+  }
+  return hash >>> 0
+}
+
+function mulberry32(seed) {
+  let value = seed >>> 0
+  return () => {
+    value = (value + 0x6D2B79F5) >>> 0
+    let t = value
+    t = Math.imul(t ^ (t >>> 15), t | 1)
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61)
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296
+  }
+}
+
+const CORE_REVIEW_TAGS = ['反脆弱', '判断力', '验证', '复盘']
+
+/** Starter controlled vocabulary: 10 subjects + 6 note types. AI may only pick from the user's topic library. */
+const DEFAULT_TOPICS = [
+  { name: '学习', group: '主题' }, { name: '工作', group: '主题' }, { name: '表达', group: '主题' },
+  { name: '关系', group: '主题' }, { name: '情绪', group: '主题' }, { name: '思维', group: '主题' },
+  { name: '行动', group: '主题' }, { name: '生活', group: '主题' }, { name: '健康', group: '主题' },
+  { name: '审美', group: '主题' },
+  { name: '复盘', group: '类型' }, { name: '方法', group: '类型' }, { name: '灵感', group: '类型' },
+  { name: '计划', group: '类型' }, { name: '素材', group: '类型' }, { name: '问题', group: '类型' },
+]
+const TOPIC_GROUPS = ['主题', '类型']
+/** Recommended size shown as guidance only. Never used to reject or truncate topics. */
+const RECOMMENDED_TOPICS = 40
+
 /* ------------------------------------------------------------------ */
 /* archive                                                             */
 /* ------------------------------------------------------------------ */
@@ -282,6 +400,11 @@ class Archive {
     this.trashDays = Number.isFinite(options.trashDays) ? Math.max(1, options.trashDays) : 7
     this.cache = new Map()
     this.ready = null
+    this.ai = options.ai ?? null
+    this.summaryJobs = new Map()
+    this.reviewPick = null
+    this.preferencesWrite = Promise.resolve()
+    this.backfill = null
   }
 
   get metaDir() {
@@ -290,6 +413,18 @@ class Archive {
 
   get foldersFile() {
     return path.join(this.metaDir, 'folders.json')
+  }
+
+  get preferencesFile() {
+    return path.join(this.metaDir, 'preferences.json')
+  }
+
+  get topicsFile() {
+    return path.join(this.metaDir, 'topics.json')
+  }
+
+  setAiService(ai) {
+    this.ai = ai
   }
 
   /* ---------------- low-level io ---------------- */
@@ -329,15 +464,97 @@ class Archive {
     await fs.copyFile(source, target)
   }
 
+  /** Timestamped bucket shared by one deletion: the md and the copied assets it referenced go into the same bucket. */
+  _trashStamp() {
+    const now = new Date()
+    return `${dateKey(now)}-${pad2(now.getHours())}${pad2(now.getMinutes())}${pad2(now.getSeconds())}${String(now.getMilliseconds()).padStart(3, '0')}`
+  }
+
   /** Move an entry into the trash bucket (date-stamped, never a plain unlink). */
-  async trashFile(folderName, fileName) {
+  async trashFile(folderName, fileName, stampFolder = null) {
     const source = path.join(this.root, folderName, fileName)
     if (!(await this._pathExists(source))) return
-    const stampFolder = `${dateKey()}-${pad2(new Date().getHours())}${pad2(new Date().getMinutes())}${pad2(new Date().getSeconds())}`
-    const target = path.join(this.metaDir, 'trash', stampFolder, folderName, fileName)
+    const bucket = stampFolder === null ? this._trashStamp() : stampFolder
+    const target = path.join(this.metaDir, 'trash', bucket, folderName, fileName)
     await fs.mkdir(path.dirname(target), { recursive: true })
     await fs.rename(source, target)
     this.cache.delete(`${folderName}/${fileName}`)
+    return bucket
+  }
+
+  /** Every .assets file still referenced (relative or absolute) by any existing entry. */
+  async _collectReferencedAssets() {
+    const referenced = new Set()
+    for (const folderName of await this._diskFolderNames()) {
+      const dir = path.join(this.root, folderName)
+      for (const fileName of await this._listDirNames(dir)) {
+        if (!fileName.toLowerCase().endsWith('.md')) continue
+        let text
+        try {
+          text = await fs.readFile(path.join(dir, fileName), 'utf8')
+        } catch {
+          continue
+        }
+        for (const ref of extractAssetReferences(text, this.root, folderName)) referenced.add(assetKey(ref.path))
+      }
+    }
+    return referenced
+  }
+
+  /** Remove now-empty date directories under .assets; never removes the .assets root itself. */
+  async _pruneEmptyAssetDirs(startDir) {
+    const assetsRoot = path.resolve(this.root, ASSETS_DIR)
+    let current = path.resolve(startDir)
+    while (true) {
+      const relative = path.relative(assetsRoot, current)
+      if (relative === '' || relative.startsWith('..') || path.isAbsolute(relative)) break
+      let names
+      try {
+        names = await fs.readdir(current)
+      } catch {
+        break
+      }
+      if (names.length > 0) break
+      try {
+        await fs.rmdir(current)
+      } catch {
+        break
+      }
+      current = path.dirname(current)
+    }
+  }
+
+  /**
+   * Move the copied assets that belonged to a deleted entry into the same trash bucket as the md.
+   * Anything referenced by another surviving entry is left in place.
+   */
+  async _trashReferencedAssets(assetPaths, stampFolder) {
+    const moved = []
+    const failed = []
+    if (assetPaths.length === 0) return { moved, failed }
+    const stillReferenced = await this._collectReferencedAssets()
+    const assetsRoot = path.join(this.root, ASSETS_DIR)
+    for (const assetPath of assetPaths) {
+      if (stillReferenced.has(assetKey(assetPath))) continue
+      let info
+      try {
+        info = await fs.stat(assetPath)
+      } catch {
+        continue
+      }
+      if (!info.isFile()) continue
+      const relative = path.relative(assetsRoot, assetPath)
+      const target = path.join(this.metaDir, 'trash', stampFolder, ASSETS_DIR, relative)
+      try {
+        await fs.mkdir(path.dirname(target), { recursive: true })
+        await fs.rename(assetPath, target)
+        moved.push(relative.split(path.sep).join('/'))
+        await this._pruneEmptyAssetDirs(path.dirname(assetPath))
+      } catch (error) {
+        failed.push({ path: relative.split(path.sep).join('/'), error: error instanceof Error ? error.message : String(error) })
+      }
+    }
+    return { moved, failed }
   }
 
   /** Drop backups older than the retention window and trash older than its own. */
@@ -378,6 +595,90 @@ class Archive {
 
   /* ---------------- folders.json ---------------- */
 
+  _defaultPreferences() {
+    return {
+      version: 1,
+      reviewEnabled: true,
+      allowedFolders: null,
+      cycleDate: '',
+      cycle: 0,
+      guideInstalled: false,
+      reviewMeta: {},
+    }
+  }
+
+  _normalizePreferences(raw) {
+    const base = this._defaultPreferences()
+    if (raw === null || typeof raw !== 'object') return base
+    base.reviewEnabled = raw.reviewEnabled !== false
+    base.allowedFolders = Array.isArray(raw.allowedFolders)
+      ? raw.allowedFolders.filter(id => typeof id === 'string' && id !== '')
+      : null
+    base.cycleDate = typeof raw.cycleDate === 'string' ? raw.cycleDate : ''
+    base.cycle = Number.isFinite(raw.cycle) ? Math.max(0, Math.trunc(raw.cycle)) : 0
+    base.guideInstalled = raw.guideInstalled === true
+    base.reviewMeta = raw.reviewMeta !== null && typeof raw.reviewMeta === 'object' && !Array.isArray(raw.reviewMeta) ? { ...raw.reviewMeta } : {}
+    return base
+  }
+
+  async readPreferences() {
+    try {
+      const raw = await fs.readFile(this.preferencesFile, 'utf8')
+      return this._normalizePreferences(JSON.parse(raw))
+    } catch {
+      return this._defaultPreferences()
+    }
+  }
+
+  async writePreferences(prefs) {
+    const task = this.preferencesWrite.catch(() => {}).then(() => this._atomicWrite(this.preferencesFile, `${JSON.stringify(prefs, null, 2)}\n`))
+    this.preferencesWrite = task
+    await task
+  }
+
+  async updatePreferences(patch = {}) {
+    await this.ensure()
+    const prefs = await this.readPreferences()
+    if (typeof patch.reviewEnabled === 'boolean') prefs.reviewEnabled = patch.reviewEnabled
+    if (patch.allowedFolders === null) prefs.allowedFolders = null
+    else if (Array.isArray(patch.allowedFolders)) prefs.allowedFolders = patch.allowedFolders.filter(id => typeof id === 'string' && id !== '')
+    if (typeof patch.cycleDate === 'string') prefs.cycleDate = patch.cycleDate
+    if (Number.isFinite(patch.cycle)) prefs.cycle = Math.max(0, Math.trunc(patch.cycle))
+    await this.writePreferences(prefs)
+    return prefs
+  }
+
+  _cleanTopicList(list) {
+    if (!Array.isArray(list)) return []
+    const out = []
+    for (const item of list) {
+      const rawName = typeof item === 'string' ? item : item?.name
+      const name = String(rawName ?? '').replace(/^[@#\s]+/, '').replace(/\s+/g, '').slice(0, 16)
+      if (!/^[\p{L}\p{N}_-]{1,16}$/u.test(name) || out.some(topic => topic.name === name)) continue
+      const group = TOPIC_GROUPS.includes(item?.group) ? item.group : '主题'
+      out.push({ name, group })
+    }
+    return out
+  }
+
+  async readTopicsDoc() {
+    try {
+      const raw = await fs.readFile(this.topicsFile, 'utf8')
+      const parsed = JSON.parse(raw)
+      if (parsed === null || typeof parsed !== 'object' || !Array.isArray(parsed.topics)) throw new Error('bad topics file')
+      return { version: 1, topics: this._cleanTopicList(parsed.topics) }
+    } catch {
+      return { version: 1, topics: DEFAULT_TOPICS.map(topic => ({ ...topic })) }
+    }
+  }
+
+  async updateTopicVocabulary(topics) {
+    await this.ensure()
+    const cleaned = this._cleanTopicList(topics)
+    await this._atomicWrite(this.topicsFile, `${JSON.stringify({ version: 1, topics: cleaned }, null, 2)}\n`)
+    return { version: 1, topics: cleaned }
+  }
+
   async readFoldersDoc() {
     try {
       const raw = await fs.readFile(this.foldersFile, 'utf8')
@@ -409,7 +710,7 @@ class Archive {
       const id = typeof section.id === 'string' && section.id.trim() !== '' ? section.id : `s${index + 1}`
       normalizedSections.push({ id, name })
     })
-    return {
+    const folder = {
       id: typeof item.id === 'string' && item.id.trim() !== '' ? item.id : `f_${Math.random().toString(36).slice(2, 10)}`,
       name: item.name.trim(),
       color: typeof item.color === 'string' && /^#[0-9a-fA-F]{6}$/.test(item.color) ? item.color : PALETTE[fallbackOrder % PALETTE.length],
@@ -419,6 +720,8 @@ class Archive {
       updatedAt: typeof item.updatedAt === 'string' ? item.updatedAt : stamp(),
       missing: false,
     }
+    if (item.builtin === true) folder.builtin = true
+    return folder
   }
 
   _newFolder(name, order) {
@@ -473,30 +776,109 @@ class Archive {
     await fs.mkdir(this.metaDir, { recursive: true })
     const diskNames = await this._diskFolderNames()
     const doc = await this.readFoldersDoc()
+    const prefs = await this.readPreferences()
+    let prefsChanged = false
     if (doc === null) {
-      const names = PRESET_FOLDERS.slice()
+      const names = [GUIDE_FOLDER_NAME, ...PRESET_FOLDERS.slice()]
       for (const name of diskNames) if (!names.includes(name)) names.push(name)
-      const folders = names.map((name, index) => this._newFolder(name, index))
+      const folders = names.map((name, index) => {
+        const folder = this._newFolder(name, name === GUIDE_FOLDER_NAME ? -1 : index)
+        if (name === GUIDE_FOLDER_NAME) {
+          folder.id = GUIDE_FOLDER_ID
+          folder.color = GUIDE_COLOR
+          folder.builtin = true
+          folder.template = { sections: [{ id: 's1', name: '说明' }] }
+        }
+        return folder
+      })
       for (const folder of folders) await fs.mkdir(path.join(this.root, folder.name), { recursive: true })
       await this.writeFoldersDoc({ version: 1, folders })
-      return
-    }
-    let changed = false
-    for (const folder of doc.folders) {
-      try {
-        await fs.mkdir(path.join(this.root, folder.name), { recursive: true })
-      } catch {
-        /* an unusable name should not break activation */
+      const guide = folders.find(folder => folder.id === GUIDE_FOLDER_ID)
+      if (guide) {
+        try {
+          const namesInside = await this._listDirNames(path.join(this.root, guide.name))
+          if (!namesInside.some(name => name.toLowerCase().endsWith('.md'))) await this._installGuideEntry(guide.name)
+        } catch {
+          /* guide installation is best-effort and never blocks archive activation */
+        }
       }
+      prefs.guideInstalled = true
+      prefsChanged = true
+    } else {
+      let changed = false
+      for (const folder of doc.folders) {
+        try {
+          await fs.mkdir(path.join(this.root, folder.name), { recursive: true })
+        } catch {
+          /* an unusable name should not break activation */
+        }
+      }
+      const known = new Set(doc.folders.map(folder => folder.name))
+      for (const name of diskNames) {
+        if (known.has(name)) continue
+        doc.folders.push(this._newFolder(name, doc.folders.length))
+        changed = true
+      }
+
+      // Non-destructive update migration: add the built-in guide once.
+      // Never rewrite an existing folder's template, color, order or entries.
+      if (!prefs.guideInstalled) {
+        const existingBuiltin = doc.folders.find(folder => folder.id === GUIDE_FOLDER_ID || folder.builtin === true)
+        const nameConflict = doc.folders.find(folder => folder.name === GUIDE_FOLDER_NAME)
+        if (existingBuiltin) {
+          prefs.guideInstalled = true
+          prefsChanged = true
+        } else if (nameConflict) {
+          // The user already owns a folder with that name: leave it untouched.
+          prefs.guideInstalled = true
+          prefsChanged = true
+        } else {
+          const guide = this._newFolder(GUIDE_FOLDER_NAME, -1)
+          guide.id = GUIDE_FOLDER_ID
+          guide.color = GUIDE_COLOR
+          guide.builtin = true
+          guide.template = { sections: [{ id: 's1', name: '说明' }] }
+          let guideAdded = false
+          try {
+            await fs.mkdir(path.join(this.root, guide.name), { recursive: true })
+            await this._installGuideEntry(guide.name)
+            doc.folders.push(guide)
+            guideAdded = true
+          } catch {
+            /* If the folder could not be created, retry on the next activation. */
+          }
+          if (guideAdded) {
+            changed = true
+            prefs.guideInstalled = true
+            prefsChanged = true
+          }
+        }
+      }
+      if (changed) await this.writeFoldersDoc({ version: 1, folders: doc.folders })
     }
-    const known = new Set(doc.folders.map(folder => folder.name))
-    for (const name of diskNames) {
-      if (known.has(name)) continue
-      doc.folders.push(this._newFolder(name, doc.folders.length))
-      changed = true
-    }
-    if (changed) await this.writeFoldersDoc({ version: 1, folders: doc.folders })
+    if (prefsChanged) await this.writePreferences(prefs)
     await this.cleanup()
+  }
+
+  async _installGuideEntry(folderName) {
+    const body = (await fs.readFile(GUIDE_SOURCE, 'utf8')).replace(/\r\n/g, '\n').replace(/\s+$/, '') + '\n'
+    const today = dateKey()
+    const now = stamp()
+    const fileName = await this._allocateFileName(folderName, today, GUIDE_TITLE)
+    const document = serializeFrontmatter({
+      date: today,
+      title: GUIDE_TITLE,
+      folder: folderName,
+      sections: sectionsFromBody(body),
+      created: now,
+      updated: now,
+      summary: GUIDE_SUMMARY,
+      summarySource: 'ai',
+      summaryUpdated: now,
+    }) + body
+    await this._atomicWrite(path.join(this.root, folderName, fileName), document)
+    this.cache.delete(`${folderName}/${fileName}`)
+    return fileName
   }
 
   /* ---------------- folder operations ---------------- */
@@ -554,6 +936,7 @@ class Archive {
     const doc = (await this.readFoldersDoc()) ?? { version: 1, folders: [] }
     const folder = doc.folders.find(candidate => candidate.id === id)
     if (folder === undefined) throw new ArchiveError('找不到这个文件夹。', 'folder-not-found')
+    if (folder.builtin === true) throw new ArchiveError('内置使用指南文件夹不能改名、换颜色或删除。', 'builtin-folder')
     if (typeof name === 'string') {
       const cleanName = name.trim()
       if (cleanName === '') throw new ArchiveError('文件夹名不能为空。', 'invalid-name')
@@ -602,18 +985,33 @@ class Archive {
     const index = doc.folders.findIndex(candidate => candidate.id === id)
     if (index < 0) throw new ArchiveError('找不到这个文件夹。', 'folder-not-found')
     const folder = doc.folders[index]
+    if (folder.builtin === true) throw new ArchiveError('内置使用指南文件夹不能删除。', 'builtin-folder')
     const dir = path.join(this.root, folder.name)
     const files = await this._listDirNames(dir)
-    for (const fileName of files) {
-      if (fileName.toLowerCase().endsWith('.md')) await this.trashFile(folder.name, fileName)
+    const mdFiles = files.filter(name => name.toLowerCase().endsWith('.md'))
+    const candidates = new Map()
+    for (const fileName of mdFiles) {
+      let text
+      try {
+        text = await fs.readFile(path.join(dir, fileName), 'utf8')
+      } catch {
+        continue
+      }
+      for (const ref of extractAssetReferences(text, this.root, folder.name)) {
+        if (ref.relative) candidates.set(assetKey(ref.path), ref.path)
+      }
     }
+    const bucket = this._trashStamp()
+    for (const fileName of mdFiles) await this._cancelSummary(`${folder.name}/${fileName}`)
+    for (const fileName of mdFiles) await this.trashFile(folder.name, fileName, bucket)
+    const assets = await this._trashReferencedAssets([...candidates.values()], bucket)
     for (const fileName of await this._listDirNames(dir)) {
       await fs.rm(path.join(dir, fileName), { recursive: true, force: true })
     }
     await fs.rm(dir, { recursive: true, force: true })
     doc.folders.splice(index, 1)
     await this.writeFoldersDoc({ version: 1, folders: doc.folders })
-    return { name: folder.name, moved: files.filter(name => name.toLowerCase().endsWith('.md')).length }
+    return { name: folder.name, moved: mdFiles.length, assetsMoved: assets.moved, assetsFailed: assets.failed }
   }
 
   /* ---------------- entry reads ---------------- */
@@ -638,6 +1036,9 @@ class Archive {
     }
     if (sections.length === 0) sections = sectionsFromBody(body)
     const fallbackTime = stat !== undefined ? new Date(stat.mtimeMs) : new Date()
+    const summary = meta !== null && typeof meta.summary === 'string' ? meta.summary.trim() : ''
+    const summarySource = meta !== null && typeof meta.summary_source === 'string' ? meta.summary_source.trim() : ''
+    const summaryUpdated = meta !== null && typeof meta.summary_updated === 'string' ? meta.summary_updated : ''
     return {
       id: `${folderName}/${fileName}`,
       folder: folderName,
@@ -652,6 +1053,11 @@ class Archive {
       words: wordCount(body),
       excerpt: excerptOf(body),
       firstLine: firstLineOf(body),
+      summary,
+      summarySource,
+      summaryUpdated,
+      summaryPending: false,
+      tags: tagsFromBody(body),
       broken: formatBroken,
     }
   }
@@ -667,7 +1073,10 @@ class Archive {
     if (!stat.isFile()) return null
     const cacheKey = `${folderName}/${fileName}`
     const cached = this.cache.get(cacheKey)
-    if (cached !== undefined && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) return cached.entry
+    if (cached !== undefined && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
+      cached.entry.summaryPending = this.summaryJobs.has(cacheKey) && cached.entry.summarySource !== 'user'
+      return cached.entry
+    }
     const parsedName = parseEntryName(fileName)
     if (parsedName === null) return null
     let text
@@ -689,6 +1098,7 @@ class Archive {
       return null
     }
     const entry = this._entryFromFile(folderName, fileName, parsedName, text, stat)
+    entry.summaryPending = this.summaryJobs.has(cacheKey) && entry.summarySource !== 'user'
     this.cache.set(cacheKey, { mtimeMs: stat.mtimeMs, size: stat.size, entry })
     return entry
   }
@@ -777,10 +1187,17 @@ class Archive {
     const existing = parseId(id)
     const now = stamp()
     if (existing !== null) {
+      await this._cancelSummary(`${existing.folder}/${existing.file}`)
       const current = await this._readEntry(existing.folder, existing.file)
       if (current === null) throw new ArchiveError('要更新的记录已经不存在了。', 'entry-not-found')
       const samePlace = existing.folder === cleanFolder && current.date === cleanDate && this._titleKey(current.title) === this._titleKey(cleanTitle)
       const created = current.created
+      const contentChanged = summaryFingerprint(current.body) !== summaryFingerprint(cleanBody)
+      const keepSummary = current.summarySource === 'user' || !contentChanged
+      const summaryFields = keepSummary
+        ? { summary: current.summary, summarySource: current.summarySource, summaryUpdated: current.summaryUpdated }
+        : { summary: '', summarySource: '', summaryUpdated: '' }
+      const needsSummary = !keepSummary
       if (samePlace) {
         await this.backupFile(existing.folder, existing.file)
         const document = serializeFrontmatter({
@@ -790,10 +1207,13 @@ class Archive {
           sections: sectionNames,
           created,
           updated: now,
+          ...summaryFields,
         }) + cleanBody
         await this._atomicWrite(path.join(this.root, cleanFolder, existing.file), document)
         this.cache.delete(`${cleanFolder}/${existing.file}`)
-        return this.readEntryById(`${cleanFolder}/${existing.file}`)
+        const nextId = `${cleanFolder}/${existing.file}`
+        if (needsSummary) this._requestSummary(nextId)
+        return this.readEntryById(nextId)
       }
       const nextFile = await this._allocateFileName(cleanFolder, cleanDate, cleanTitle)
       await this.backupFile(existing.folder, existing.file)
@@ -804,12 +1224,15 @@ class Archive {
         sections: sectionNames,
         created,
         updated: now,
+        ...summaryFields,
       }) + cleanBody
       await this._atomicWrite(path.join(this.root, cleanFolder, nextFile), document)
       await fs.rm(path.join(this.root, existing.folder, existing.file), { force: true })
       this.cache.delete(`${existing.folder}/${existing.file}`)
       this.cache.delete(`${cleanFolder}/${nextFile}`)
-      return this.readEntryById(`${cleanFolder}/${nextFile}`)
+      const nextId = `${cleanFolder}/${nextFile}`
+      if (needsSummary) this._requestSummary(nextId)
+      return this.readEntryById(nextId)
     }
 
     const nextFile = await this._allocateFileName(cleanFolder, cleanDate, cleanTitle)
@@ -823,56 +1246,450 @@ class Archive {
     }) + cleanBody
     await this._atomicWrite(path.join(this.root, cleanFolder, nextFile), document)
     this.cache.delete(`${cleanFolder}/${nextFile}`)
-    return this.readEntryById(`${cleanFolder}/${nextFile}`)
+    const nextId = `${cleanFolder}/${nextFile}`
+    this._requestSummary(nextId)
+    return this.readEntryById(nextId)
   }
 
   _titleKey(title) {
     return safeTitle(title)
   }
 
+  /* ---------------- AI summary jobs ---------------- */
+
+  async _writeSummaryFields(entry, fields) {
+    const parsed = parseId(entry.id)
+    if (parsed === null) throw new ArchiveError('条目 id 不合法。', 'invalid-id')
+    await this.backupFile(parsed.folder, parsed.file)
+    const document = serializeFrontmatter({
+      date: entry.date,
+      title: entry.title,
+      folder: entry.folder,
+      sections: entry.sections,
+      created: entry.created,
+      updated: entry.updated,
+      summary: fields.summary,
+      summarySource: fields.summarySource,
+      summaryUpdated: stamp(),
+    }) + entry.body
+    await this._atomicWrite(path.join(this.root, parsed.folder, parsed.file), document)
+    this.cache.delete(entry.id)
+    return this.readEntryById(entry.id)
+  }
+
+  /**
+   * Queue one automatic summary. The first read after queueing exposes
+   * summaryPending for the UI; the markdown is rewritten once the model (or
+   * local fallback) returns. A manual summary always wins.
+   */
+  _requestSummary(id) {
+    if (!this.ai || typeof this.ai.generateSummary !== 'function') return
+    if (this.summaryJobs.has(id)) return
+    const parsed = parseId(id)
+    if (parsed === null) return
+    const job = { startedAt: Date.now(), phase: 'generating', cancelled: false, promise: null }
+    this.summaryJobs.set(id, job)
+    this.cache.delete(id)
+    job.promise = (async () => {
+      let retry = false
+      try {
+        const entry = await this._readEntry(parsed.folder, parsed.file)
+        if (entry === null || entry.summarySource === 'user' || job.cancelled) return
+        let result
+        try {
+          result = await this.ai.generateSummary(entry)
+        } catch {
+          result = { summary: fallbackSummary(entry.body), source: 'local', degraded: true }
+        }
+        const summary = typeof result?.summary === 'string' && result.summary.trim() !== '' ? result.summary.trim() : fallbackSummary(entry.body)
+        const summarySource = result?.source === 'ai' ? 'ai' : (result?.source === 'local' ? 'local' : 'ai')
+        const latest = await this._readEntry(parsed.folder, parsed.file)
+        if (latest === null || latest.summarySource === 'user' || job.cancelled) return
+        if (latest.body !== entry.body) {
+          // Content changed while the model was thinking; never write a stale summary.
+          retry = true
+          return
+        }
+        job.phase = 'writing'
+        if (job.cancelled) return
+        await this._writeSummaryFields(latest, { summary, summarySource })
+      } catch {
+        /* A summary is helpful, never required for saving or reading a note. */
+      } finally {
+        if (this.summaryJobs.get(id) === job) this.summaryJobs.delete(id)
+        this.cache.delete(id)
+        if (retry && !job.cancelled) this._requestSummary(id)
+      }
+    })()
+  }
+
+  async _cancelSummary(id) {
+    const job = this.summaryJobs.get(id)
+    if (!job) return
+    job.cancelled = true
+    if (job.phase === 'writing' && job.promise) {
+      try { await job.promise } catch { /* ignore */ }
+    }
+  }
+
+  async ensureSummary(id) {
+    const entry = await this.readEntryById(id)
+    if (entry.summarySource === 'user') return entry
+    if (entry.summary.trim() !== '') return entry
+    this._requestSummary(id)
+    return this.readEntryById(id)
+  }
+
+  async updateSummary(id, { summary, source } = {}) {
+    const entry = await this.readEntryById(id)
+    await this._cancelSummary(id)
+    const clean = String(summary ?? '').replace(/\s+/g, ' ').trim()
+    if (clean === '') throw new ArchiveError('摘要不能为空。', 'empty-summary')
+    if (clean.length > 500) throw new ArchiveError('摘要最多 500 个字。', 'summary-too-long')
+    return this._writeSummaryFields(entry, { summary: clean, summarySource: source === 'ai' ? 'ai' : 'user' })
+  }
+
+  async rewriteSummary(id, options = {}) {
+    const entry = await this.readEntryById(id)
+    if (!this.ai || typeof this.ai.generateSummary !== 'function') {
+      throw new ArchiveError('DSH 的模型服务暂时不可用。', 'ai-unavailable')
+    }
+    const result = await this.ai.generateSummary(entry, { rewrite: true, avoid: typeof options.avoid === 'string' ? options.avoid : entry.summary })
+    return result
+  }
+
+  getBackfillStatus() {
+    const job = this.backfill
+    if (job === null || job === undefined) {
+      return { running: false, total: 0, done: 0, ai: 0, local: 0, failed: 0, cancelRequested: false, startedAt: null, finishedAt: null, currentTitle: null }
+    }
+    return {
+      running: job.running === true,
+      total: job.total,
+      done: job.done,
+      ai: job.ai,
+      local: job.local,
+      failed: job.failed,
+      cancelRequested: job.cancelRequested === true,
+      startedAt: job.startedAt,
+      finishedAt: job.finishedAt,
+      currentTitle: job.currentTitle ?? null,
+    }
+  }
+
+  async startSummaryBackfill() {
+    await this.ensure()
+    if (this.backfill !== null && this.backfill.running === true) return this.getBackfillStatus()
+    const folders = await this.listFolders()
+    const builtin = new Set(folders.filter(folder => folder.builtin === true).map(folder => folder.name))
+    const entries = await this.listEntries({})
+    const targets = entries.filter(entry => {
+      if (builtin.has(entry.folder) || entry.summarySource === 'user') return false
+      if (typeof entry.summary === 'string' && entry.summary.trim() !== '' && entry.summarySource !== 'local') return false
+      return true
+    })
+    const job = { running: true, total: targets.length, done: 0, ai: 0, local: 0, failed: 0, cancelRequested: false, startedAt: stamp(), finishedAt: null, currentTitle: null }
+    this.backfill = job
+    if (targets.length === 0) {
+      job.running = false
+      job.finishedAt = stamp()
+      return this.getBackfillStatus()
+    }
+    void this._runSummaryBackfill(targets, job)
+    return this.getBackfillStatus()
+  }
+
+  async _runSummaryBackfill(targets, job) {
+    for (const target of targets) {
+      if (job.cancelRequested) break
+      const parsed = parseId(target.id)
+      if (parsed === null) { job.done += 1; continue }
+      await this._cancelSummary(target.id)
+      let entry = await this._readEntry(parsed.folder, parsed.file)
+      if (entry === null) { job.done += 1; continue }
+      if (entry.summarySource === 'user' || (typeof entry.summary === 'string' && entry.summary.trim() !== '' && entry.summarySource !== 'local')) {
+        job.done += 1
+        continue
+      }
+      job.currentTitle = entry.title || `${entry.folder} · ${entry.date}`
+      let result
+      try {
+        result = this.ai && typeof this.ai.generateSummary === 'function'
+          ? await this.ai.generateSummary(entry)
+          : { summary: fallbackSummary(entry.body), source: 'local', degraded: true }
+      } catch {
+        result = { summary: fallbackSummary(entry.body), source: 'local', degraded: true }
+      }
+      if (job.cancelRequested) break
+      const latest = await this._readEntry(parsed.folder, parsed.file)
+      if (latest === null) { job.done += 1; job.failed += 1; continue }
+      if (latest.summarySource === 'user') { job.done += 1; continue }
+      if (latest.body !== entry.body) { job.done += 1; job.failed += 1; continue }
+      try {
+        const summary = typeof result?.summary === 'string' && result.summary.trim() !== '' ? result.summary.trim() : fallbackSummary(latest.body)
+        const source = result?.source === 'ai' ? 'ai' : 'local'
+        await this._writeSummaryFields(latest, { summary, summarySource: source })
+        job.done += 1
+        if (source === 'ai') job.ai += 1
+        else job.local += 1
+      } catch {
+        job.done += 1
+        job.failed += 1
+      }
+    }
+    job.currentTitle = null
+    job.running = false
+    job.finishedAt = stamp()
+  }
+
+  cancelSummaryBackfill() {
+    if (this.backfill !== null && this.backfill !== undefined && this.backfill.running === true) this.backfill.cancelRequested = true
+    return this.getBackfillStatus()
+  }
+
+  async applyTopicSuggestions(items, vocabulary = null) {
+    if (!Array.isArray(items)) throw new ArchiveError('话题建议格式不对。', 'invalid-topics')
+    const chosen = Array.isArray(vocabulary) && vocabulary.length > 0
+      ? { version: 1, topics: this._cleanTopicList(vocabulary) }
+      : await this.readTopicsDoc()
+    const allowed = new Set(chosen.topics.map(topic => topic.name))
+    let entriesChanged = 0
+    let tagsAdded = 0
+    let tagsRemoved = 0
+    for (const item of items) {
+      if (item === null || typeof item !== 'object' || typeof item.id !== 'string') continue
+      const parsed = parseId(item.id)
+      if (parsed === null) continue
+      const entry = await this._readEntry(parsed.folder, parsed.file)
+      if (entry === null) continue
+      await this._cancelSummary(entry.id)
+      const oldStandalone = standaloneTagsFromBody(entry.body)
+      const inlineTags = inlineTagsFromBody(entry.body)
+      const existing = new Set(inlineTags)
+      const proposed = []
+      for (const raw of Array.isArray(item.tags) ? item.tags : []) {
+        const tag = String(raw ?? '').replace(/^[@#]+/, '').replace(/[\s,，。；;、]+/g, '').slice(0, 16)
+        if (!allowed.has(tag) || proposed.includes(tag)) continue
+        proposed.push(tag)
+        if (proposed.length >= 2) break
+      }
+      const sameAsOld = oldStandalone.length > 0 && oldStandalone.length === proposed.length && oldStandalone.every(tag => proposed.includes(tag))
+      if (sameAsOld) continue
+      const toAppend = proposed.filter(tag => !existing.has(tag))
+      if (oldStandalone.length === 0 && toAppend.length === 0) continue
+      let base = oldStandalone.length > 0 ? removeStandaloneTagLines(entry.body) : entry.body
+      let body = base.replace(/\s+$/, '')
+      if (toAppend.length > 0) body = `${body === '' ? '' : body + '\n\n'}${toAppend.map(tag => `@${tag}`).join(' ')}\n`
+      else body += '\n'
+      if (body === entry.body) continue
+      await this.backupFile(parsed.folder, parsed.file)
+      const now = stamp()
+      const document = serializeFrontmatter({
+        date: entry.date,
+        title: entry.title,
+        folder: entry.folder,
+        sections: entry.sections,
+        created: entry.created,
+        updated: now,
+        summary: entry.summary,
+        summarySource: entry.summarySource,
+        summaryUpdated: entry.summaryUpdated,
+      }) + body
+      await this._atomicWrite(path.join(this.root, parsed.folder, parsed.file), document)
+      this.cache.delete(entry.id)
+      entriesChanged += 1
+      tagsAdded += toAppend.length
+      tagsRemoved += oldStandalone.length
+    }
+    if (Array.isArray(vocabulary) && vocabulary.length > 0) await this.updateTopicVocabulary(chosen.topics)
+    return { entries: entriesChanged, tags: tagsAdded, removed: tagsRemoved, vocabulary: chosen.topics.length }
+  }
+
   async deleteEntry(id) {
     const parsed = parseId(id)
     if (parsed === null) throw new ArchiveError('条目 id 不合法。', 'invalid-id')
     await this.ensure()
+    await this._cancelSummary(id)
     const entry = await this._readEntry(parsed.folder, parsed.file)
     if (entry === null) throw new ArchiveError('找不到这条记录。', 'entry-not-found')
-    await this.trashFile(parsed.folder, parsed.file)
-    return { id, trashed: true }
+    const candidates = new Map()
+    for (const ref of extractAssetReferences(entry.body, this.root, parsed.folder)) {
+      if (ref.relative) candidates.set(assetKey(ref.path), ref.path)
+    }
+    const bucket = this._trashStamp()
+    await this.trashFile(parsed.folder, parsed.file, bucket)
+    const assets = await this._trashReferencedAssets([...candidates.values()], bucket)
+    return { id, trashed: true, assetsMoved: assets.moved, assetsFailed: assets.failed }
   }
 
   /* ---------------- search / calendar / stats ---------------- */
 
   async search({ query, folder, from, to, limit = 60 }) {
-    const needle = String(query ?? '').trim()
-    if (needle === '') return []
-    const lower = needle.toLowerCase()
+    const tokens = String(query ?? '').trim().split(/\s+/).filter(Boolean)
+    if (tokens.length === 0) return []
+    const wantedTags = []
+    const keywords = []
+    for (const token of tokens) {
+      if (token.startsWith('@') && token.length > 1) wantedTags.push(token.slice(1))
+      else keywords.push(token)
+    }
     const entries = await this.listEntries({ folder, from, to })
     const hits = []
     for (const entry of entries) {
-      const haystack = entry.body.toLowerCase()
-      const index = haystack.indexOf(lower)
-      if (index >= 0) {
-        hits.push({
-          id: entry.id,
-          folder: entry.folder,
-          date: entry.date,
-          title: entry.title,
-          field: 'body',
-          snippet: snippetAround(entry.body, index, needle.length),
-        })
-      } else if (entry.title.toLowerCase().includes(lower)) {
-        hits.push({
-          id: entry.id,
-          folder: entry.folder,
-          date: entry.date,
-          title: entry.title,
-          field: 'title',
-          snippet: entry.title,
-        })
+      if (wantedTags.length > 0 && !wantedTags.every(tag => entry.tags.includes(tag))) continue
+      const haystack = `${entry.title}\n${entry.body}`.toLowerCase()
+      if (!keywords.every(word => haystack.includes(word.toLowerCase()))) continue
+      let field = 'body'
+      let snippet = entry.excerpt || entry.firstLine || entry.title
+      let earliest = -1
+      let earliestLength = 0
+      const lowerBody = entry.body.toLowerCase()
+      for (const word of keywords) {
+        const index = lowerBody.indexOf(word.toLowerCase())
+        if (index >= 0 && (earliest < 0 || index < earliest)) {
+          earliest = index
+          earliestLength = word.length
+        }
       }
+      if (earliest >= 0) {
+        snippet = snippetAround(entry.body, earliest, earliestLength)
+      } else if (keywords.length > 0) {
+        field = 'title'
+        snippet = entry.title
+      }
+      hits.push({
+        id: entry.id,
+        folder: entry.folder,
+        date: entry.date,
+        title: entry.title,
+        field,
+        snippet,
+        tags: entry.tags,
+      })
       if (hits.length >= limit) break
     }
     return hits
+  }
+
+  /* ---------------- overview review card ---------------- */
+
+  _reviewWeight(entry, meta, now) {
+    const today = new Date()
+    today.setHours(0, 0, 0, 0)
+    const date = new Date(`${entry.date}T00:00:00`)
+    const ageDays = Number.isFinite(date.getTime()) ? Math.max(0, Math.round((today.getTime() - date.getTime()) / 86400000)) : 0
+    let weight = 1
+    weight += Math.min(ageDays / 14, 3) * 0.9
+    if (!meta.lastReviewedAt) {
+      weight += 0.9
+    } else {
+      const reviewed = Date.parse(meta.lastReviewedAt)
+      if (Number.isFinite(reviewed)) {
+        const since = (now - reviewed) / 86400000
+        if (since >= 0 && since < 3) weight *= 0.45
+        weight += Math.min(Math.max(since, 0) / 21, 2) * 0.35
+      }
+    }
+    const openTasks = (String(entry.body ?? '').match(/^\s*[-*]\s+\[ \]\s+/gm) ?? []).length
+    weight += Math.min(openTasks, 3) * 0.4
+    if (entry.tags.some(tag => CORE_REVIEW_TAGS.includes(tag))) weight += 0.55
+    if (meta.lastSkippedAt) {
+      const skipped = Date.parse(meta.lastSkippedAt)
+      if (Number.isFinite(skipped) && (now - skipped) / 86400000 < 7) weight *= 0.5
+    }
+    if (entry.words < 25) weight *= 0.55
+    return Math.max(0.03, weight)
+  }
+
+  _pickReviewEntry(entries, prefs, avoidId) {
+    if (entries.length === 0) return null
+    const seed = `${dateKey()}:${prefs.cycle ?? 0}`
+    const random = mulberry32(hashString(seed))
+    const now = Date.now()
+    const metaMap = prefs.reviewMeta ?? {}
+    const items = entries.map(entry => {
+      const meta = metaMap[entry.id] ?? {}
+      let weight = this._reviewWeight(entry, meta, now)
+      if (avoidId && entry.id === avoidId && entries.length > 1) weight *= 0.025
+      return { entry, weight }
+    })
+    const total = items.reduce((sum, item) => sum + item.weight, 0)
+    let roll = random() * total
+    for (const item of items) {
+      if (roll < item.weight) return item.entry
+      roll -= item.weight
+    }
+    return items[items.length - 1].entry
+  }
+
+  async _reviewEntries(prefs) {
+    const folders = await this.listFolders()
+    const byName = new Map(folders.map(folder => [folder.name, folder]))
+    const entries = await this.listEntries({})
+    const today = dateKey()
+    return entries.filter(entry => {
+      if (!(entry.date < today)) return false
+      const folder = byName.get(entry.folder)
+      if (!folder || folder.builtin === true) return false
+      if (Array.isArray(prefs.allowedFolders) && !prefs.allowedFolders.includes(folder.id)) return false
+      return entry.words >= 8
+    })
+  }
+
+  async pickReview({ next = false } = {}) {
+    await this.ensure()
+    const today = dateKey()
+    let prefs = await this.readPreferences()
+    if (prefs.reviewEnabled === false) {
+      this.reviewPick = null
+      return null
+    }
+    let prefsChanged = false
+    if (prefs.cycleDate !== today) {
+      prefs.cycleDate = today
+      prefs.cycle = 0
+      prefsChanged = true
+    }
+    const oldKey = `${today}:${prefs.cycle ?? 0}`
+    let avoidId = null
+    if (next === true) {
+      let currentId = this.reviewPick && this.reviewPick.key === oldKey ? this.reviewPick.id : null
+      if (!currentId) {
+        const entries = await this._reviewEntries(prefs)
+        currentId = this._pickReviewEntry(entries, prefs, null)?.id ?? null
+      }
+      if (currentId) {
+        const meta = prefs.reviewMeta[currentId] ?? {}
+        prefs.reviewMeta[currentId] = { ...meta, lastSkippedAt: stamp() }
+        avoidId = currentId
+      }
+      prefs.cycle = (prefs.cycle ?? 0) + 1
+      prefs.cycleDate = today
+      prefsChanged = true
+    }
+    if (prefsChanged) await this.writePreferences(prefs)
+    const key = `${today}:${prefs.cycle ?? 0}`
+    const entries = await this._reviewEntries(prefs)
+    if (this.reviewPick && this.reviewPick.key === key && entries.some(entry => entry.id === this.reviewPick.id)) {
+      return this.readEntryById(this.reviewPick.id)
+    }
+    const picked = this._pickReviewEntry(entries, prefs, avoidId)
+    this.reviewPick = picked ? { key, id: picked.id } : null
+    return picked
+  }
+
+  async markReviewSeen(id) {
+    await this.ensure()
+    const entry = await this.readEntryById(id)
+    const prefs = await this.readPreferences()
+    const meta = prefs.reviewMeta[id] ?? {}
+    prefs.reviewMeta[id] = {
+      ...meta,
+      count: Number.isFinite(meta.count) ? meta.count + 1 : 1,
+      lastReviewedAt: stamp(),
+    }
+    await this.writePreferences(prefs)
+    return { id: entry.id }
   }
 
   async calendar({ folder, month }) {
@@ -943,6 +1760,7 @@ class Archive {
         name: folder.name,
         color: folder.color,
         order: folder.order,
+        builtin: folder.builtin === true,
         template: folder.template,
         count: own.length,
         lastDate: own.length > 0 ? own[0].date : '',
@@ -1137,6 +1955,78 @@ async function handleAssetUpload(req, res, rootDir, query) {
     path: `../${ASSETS_DIR}/${dateFolder}/${savedName}`,
     size: buffer.length,
   })
+}
+
+/** Case-insensitive key on Windows so the same copied file is recognised regardless of path casing. */
+function assetKey(filePath) {
+  return process.platform === 'win32' ? filePath.toLowerCase() : filePath
+}
+
+/** Return the absolute path when it is strictly inside <root>/.assets, otherwise null. */
+function assetPathInside(rootDir, candidate) {
+  const assetsRoot = path.resolve(rootDir, ASSETS_DIR)
+  const absolute = path.resolve(candidate)
+  const relative = path.relative(assetsRoot, absolute)
+  if (relative === '' || relative.startsWith('..') || path.isAbsolute(relative)) return null
+  return absolute
+}
+
+/** Raw and percent-decoded variants of a path destination. */
+function pathVariants(value) {
+  const variants = [value]
+  if (/%[0-9a-fA-F]{2}/.test(value)) {
+    try {
+      const decoded = decodeURIComponent(value)
+      if (decoded !== value) variants.push(decoded)
+    } catch {
+      /* keep the raw value only */
+    }
+  }
+  return variants
+}
+
+/**
+ * Pull markdown image / link destinations out of an entry and keep those that resolve inside
+ * <root>/.assets. Fenced code blocks and inline code are ignored. Each result carries whether
+ * its destination was written as a relative path; absolute paths and file:// URLs are flagged false.
+ */
+function extractAssetReferences(text, rootDir, folderName) {
+  const refs = new Map()
+  const cleaned = String(text ?? '')
+    .replace(/^```[^\n]*\n[\s\S]*?^```[ \t]*$/gm, '')
+    .replace(/`[^`\n]*`/g, '')
+  const pattern = /!?\[[^\]]*\]\(\s*(<[^>\n]+>|[^)\n]+?)\s*\)/g
+  let match
+  while ((match = pattern.exec(cleaned)) !== null) {
+    let dest = match[1].trim()
+    if (dest.startsWith('<') && dest.endsWith('>')) dest = dest.slice(1, -1).trim()
+    if (dest === '') continue
+    let relativeSyntax = false
+    let candidates
+    if (/^file:/i.test(dest)) {
+      try {
+        candidates = [fileURLToPath(dest)]
+      } catch {
+        candidates = []
+      }
+    } else if (/^[a-zA-Z]:[\\/]/.test(dest) || dest.startsWith('\\\\') || dest.startsWith('/')) {
+      candidates = pathVariants(dest)
+    } else if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(dest)) {
+      continue
+    } else {
+      relativeSyntax = true
+      const base = path.join(rootDir, folderName)
+      candidates = pathVariants(dest).map(value => path.resolve(base, value))
+    }
+    for (const candidate of candidates) {
+      const inside = assetPathInside(rootDir, candidate)
+      if (inside === null) continue
+      const key = assetKey(inside)
+      const existing = refs.get(key)
+      if (existing === undefined || (relativeSyntax && !existing.relative)) refs.set(key, { path: inside, relative: relativeSyntax })
+    }
+  }
+  return [...refs.values()]
 }
 
 /** Resolve a markdown destination (absolute, file://, or relative to the entry's folder). */
@@ -1397,6 +2287,11 @@ function createApiHandler(archive) {
                 words: entry.words,
                 excerpt: entry.excerpt,
                 firstLine: entry.firstLine,
+                summary: entry.summary,
+                summarySource: entry.summarySource,
+                summaryUpdated: entry.summaryUpdated,
+                summaryPending: entry.summaryPending === true,
+                tags: entry.tags,
                 created: entry.created,
                 updated: entry.updated,
                 broken: entry.broken,
@@ -1426,6 +2321,24 @@ function createApiHandler(archive) {
           }
           case 'stats': {
             sendJson(res, 200, await archive.stats({ folder: query.folder }))
+            return
+          }
+          case 'preferences': {
+            await archive.ensure()
+            sendJson(res, 200, { preferences: await archive.readPreferences() })
+            return
+          }
+          case 'topics/vocabulary': {
+            const doc = await archive.readTopicsDoc()
+            sendJson(res, 200, { topics: doc.topics, defaults: DEFAULT_TOPICS, maxPerEntry: 2, recommendedTopics: RECOMMENDED_TOPICS })
+            return
+          }
+          case 'summaries/backfill/status':
+            sendJson(res, 200, { status: archive.getBackfillStatus() })
+            return
+          case 'review': {
+            const entry = await archive.pickReview({ next: false })
+            sendJson(res, 200, { entry })
             return
           }
           case 'config':
@@ -1464,6 +2377,64 @@ function createApiHandler(archive) {
             return
           case 'entry/delete':
             sendJson(res, 200, { deleted: await archive.deleteEntry(body.id) })
+            return
+          case 'preferences/update':
+            sendJson(res, 200, { preferences: await archive.updatePreferences(body) })
+            return
+          case 'review/next':
+            sendJson(res, 200, { entry: await archive.pickReview({ next: true }) })
+            return
+          case 'review/seen':
+            sendJson(res, 200, { ok: await archive.markReviewSeen(body.id) })
+            return
+          case 'entry/summary/ensure':
+            sendJson(res, 200, { entry: await archive.ensureSummary(body.id) })
+            return
+          case 'entry/summary/update':
+            sendJson(res, 200, { entry: await archive.updateSummary(body.id, { summary: body.summary, source: body.source }) })
+            return
+          case 'entry/summary/rewrite':
+            sendJson(res, 200, { result: await archive.rewriteSummary(body.id, { avoid: body.avoid }) })
+            return
+          case 'topics/suggest': {
+            const scope = body.scope === 'all' ? 'all' : 'folder'
+            const folders = await archive.listFolders()
+            const builtinNames = new Set(folders.filter(folder => folder.builtin === true).map(folder => folder.name))
+            const entries = (await archive.listEntries({ folder: scope === 'all' ? undefined : body.folder }))
+              .filter(entry => !builtinNames.has(entry.folder))
+            const topicsDoc = await archive.readTopicsDoc()
+            const organized = await archive.ai.suggestTopics(entries, { vocabulary: topicsDoc.topics, recommendedTopics: RECOMMENDED_TOPICS })
+            const suggestions = organized.items
+            const byId = new Map(entries.map(entry => [entry.id, entry]))
+            const items = suggestions.map(item => {
+              const entry = byId.get(item.id)
+              return {
+                ...item,
+                title: entry?.title ?? '',
+                date: entry?.date ?? '',
+                folder: entry?.folder ?? '',
+                excerpt: entry?.excerpt ?? '',
+                currentTags: entry?.tags ?? [],
+                standaloneTags: entry === undefined ? [] : standaloneTagsFromBody(entry.body),
+                inlineTags: entry === undefined ? [] : inlineTagsFromBody(entry.body),
+              }
+            })
+            sendJson(res, 200, { items, total: entries.length, scope, folder: scope === 'folder' ? body.folder : null, vocabulary: organized.vocabulary, planDegraded: organized.planDegraded === true, recommendedTopics: RECOMMENDED_TOPICS })
+            return
+          }
+          case 'topics/apply':
+            sendJson(res, 200, { result: await archive.applyTopicSuggestions(body.items, body.vocabulary) })
+            return
+          case 'topics/vocabulary/update': {
+            const doc = await archive.updateTopicVocabulary(body.topics)
+            sendJson(res, 200, { topics: doc.topics, defaults: DEFAULT_TOPICS, maxPerEntry: 2, recommendedTopics: RECOMMENDED_TOPICS })
+            return
+          }
+          case 'summaries/backfill/start':
+            sendJson(res, 200, { status: await archive.startSummaryBackfill() })
+            return
+          case 'summaries/backfill/cancel':
+            sendJson(res, 200, { status: archive.cancelSummaryBackfill() })
             return
           case 'open': {
             const found = await resolveExistingFile(body.path, archive.root, body.folder)
@@ -1738,6 +2709,7 @@ function buildTools(archive) {
                 title: { type: 'string' },
                 field: { type: 'string' },
                 snippet: { type: 'string' },
+                tags: { type: 'array', items: { type: 'string' } },
               },
               required: ['id', 'folder', 'date', 'title', 'field', 'snippet'],
             },
@@ -1938,6 +2910,7 @@ export function apply(ctx, config) {
       backupDays: config?.backupDays,
       trashDays: config?.trashDays,
     })
+    archive.setAiService(createAiService(ctx))
 
     ctx.effect(() => {
       void archive.ensure().catch(error => {

@@ -529,6 +529,49 @@ window.__ModuleLoader__.load({
       const match = /T(\d{2}):(\d{2})/.exec(text);
       return match === null ? '' : match[1] + ':' + match[2];
     }
+    function shiftDateKey(key, delta) {
+      const date = parseDateKey(key);
+      if (date === null) return key;
+      date.setDate(date.getDate() + delta);
+      return date.getFullYear() + '-' + pad2(date.getMonth() + 1) + '-' + pad2(date.getDate());
+    }
+    function openTasksOf(body) {
+      const out = [];
+      for (const line of String(body || '').replace(/\r\n/g, '\n').split('\n')) {
+        const match = /^\s*[-*]\s+\[ \]\s+(.+)$/.exec(line);
+        if (match !== null) out.push(match[1].trim());
+      }
+      return out;
+    }
+    function appendTasksToBody(body, tasks) {
+      const lines = String(body || '').replace(/\r\n/g, '\n').split('\n');
+      const existing = new Set();
+      for (const line of lines) {
+        const match = /^\s*[-*]\s+\[[ xX]\]\s+(.+)$/.exec(line);
+        if (match !== null) existing.add(match[1].trim().replace(/\s+/g, ' '));
+      }
+      const fresh = [];
+      for (const task of tasks) {
+        const norm = task.trim().replace(/\s+/g, ' ');
+        if (norm !== '' && !existing.has(norm)) { existing.add(norm); fresh.push('- [ ] ' + task.trim()); }
+      }
+      if (fresh.length === 0) return { body: String(body || '').replace(/\n*$/, '\n'), added: 0 };
+      let heading = -1;
+      for (let index = 0; index < lines.length; index += 1) if (/^##[ ]+待办[ ]*$/.test(lines[index])) { heading = index; break; }
+      if (heading < 0) {
+        while (lines.length > 0 && lines[lines.length - 1].trim() === '') lines.pop();
+        if (lines.length > 0) lines.push('');
+        lines.push('## 待办', '', ...fresh);
+      } else {
+        let end = lines.length;
+        for (let index = heading + 1; index < lines.length; index += 1) if (/^##[ ]+/.test(lines[index])) { end = index; break; }
+        const content = lines.slice(heading + 1, end);
+        while (content.length > 0 && content[content.length - 1].trim() === '') content.pop();
+        const replacement = content.length > 0 ? content.concat(['', ...fresh]) : ['', ...fresh];
+        lines.splice(heading + 1, end - heading - 1, ...replacement);
+      }
+      return { body: lines.join('\n').replace(/\n*$/, '\n'), added: fresh.length };
+    }
 
     function relativeLabel(key) {
       const today = todayKey();
@@ -606,8 +649,37 @@ window.__ModuleLoader__.load({
         lines.push('sections:');
         for (const section of sections) lines.push('  - ' + section);
       }
+      if (typeof entry.summary === 'string' && entry.summary.trim() !== '') {
+        lines.push('summary: ' + JSON.stringify(entry.summary.trim()), 'summary_source: ' + (entry.summarySource === 'user' ? 'user' : entry.summarySource === 'local' ? 'local' : 'ai'));
+        if (typeof entry.summaryUpdated === 'string' && entry.summaryUpdated !== '') lines.push('summary_updated: ' + JSON.stringify(entry.summaryUpdated));
+      }
       lines.push('created: ' + (entry.created || ''), 'updated: ' + (entry.updated || ''), '---', '');
       return lines.join('\n') + (entry.body || '');
+    }
+
+    const TAG_BOUNDARY_SOURCE = '^|[\\s，。；：、！？（）()【】「」『』《》“”‘’"\'·—>]';
+    function tagsFromBody(body) {
+      const source = String(body || '').replace(/```[\s\S]*?```/g, ' ').replace(/`[^`\n]*`/g, ' ');
+      const re = new RegExp('(' + TAG_BOUNDARY_SOURCE + ')@([\\p{L}\\p{N}_-]{1,24})', 'gu');
+      const out = [];
+      let match;
+      while ((match = re.exec(source)) !== null) {
+        const tag = match[2];
+        if (tag && !out.includes(tag)) out.push(tag);
+      }
+      return out;
+    }
+    function summaryLabelOf(entry) {
+      if (!entry) return 'AI 摘要';
+      if (entry.summarySource === 'user') return '我的摘要';
+      if (entry.summarySource === 'local') return '自动摘要';
+      return 'AI 摘要';
+    }
+    function summaryTextOf(entry) {
+      if (!entry) return '';
+      if (entry.summaryPending) return 'AI 正在整理摘要…';
+      if (typeof entry.summary === 'string' && entry.summary.trim() !== '') return entry.summary;
+      return '';
     }
 
     /** Save a text file through the browser; returns false when unsupported. */
@@ -651,12 +723,30 @@ window.__ModuleLoader__.load({
 
     function renderInline(text, keyPrefix, ctx) {
       const nodes = [];
+      let plainSeq = 0;
+      const pushPlain = value => {
+        const source = String(value || '');
+        if (source === '') return;
+        if (!ctx || typeof ctx.onSearchTag !== 'function') { nodes.push(source); return; }
+        const re = new RegExp('(' + TAG_BOUNDARY_SOURCE + ')@([\\p{L}\\p{N}_-]{1,24})', 'gu');
+        let cursor = 0;
+        let match;
+        while ((match = re.exec(source)) !== null) {
+          const at = match.index + match[1].length;
+          if (at > cursor) nodes.push(source.slice(cursor, at));
+          const tag = match[2];
+          const key = keyPrefix + '-tag-' + (plainSeq++);
+          nodes.push(h('button', { key, type: 'button', className: 'dr-tag', title: '按这个话题搜索', onClick: () => ctx.onSearchTag(tag) }, '@' + tag));
+          cursor = at + tag.length + 1;
+        }
+        if (cursor < source.length) nodes.push(source.slice(cursor));
+      };
       const pattern = /(!\[[^\]]*\]\(<[^>]+>\)|!\[[^\]]*\]\([^)]+\)|\*\*[^*]+\*\*|__[^_]+__|`[^`]+`|\*[^*\n]+\*|_[^_\n]+_|\[[^\]]+\]\(<[^>]+>\)|\[[^\]]+\]\([^)]+\)|https?:\/\/[^\s)]+)/g;
       let cursor = 0;
       let index = 0;
       let match;
       while ((match = pattern.exec(text)) !== null) {
-        if (match.index > cursor) nodes.push(text.slice(cursor, match.index));
+        if (match.index > cursor) pushPlain(text.slice(cursor, match.index));
         const token = match[0];
         const key = keyPrefix + '-' + index++;
         if (token.startsWith('![')) {
@@ -678,15 +768,15 @@ window.__ModuleLoader__.load({
             }
           }
         } else if (token.startsWith('**') && token.endsWith('**') && token.length > 4) {
-          nodes.push(h('strong', { key }, token.slice(2, -2)));
+          nodes.push(h('strong', { key }, renderInline(token.slice(2, -2), key + '-s', ctx)));
         } else if (token.startsWith('__') && token.endsWith('__') && token.length > 4) {
-          nodes.push(h('strong', { key }, token.slice(2, -2)));
+          nodes.push(h('strong', { key }, renderInline(token.slice(2, -2), key + '-s', ctx)));
         } else if (token.startsWith('`') && token.endsWith('`') && token.length > 2) {
           nodes.push(h('code', { key, className: 'dr-code' }, token.slice(1, -1)));
         } else if (token.startsWith('*') && token.endsWith('*') && token.length > 2) {
-          nodes.push(h('em', { key }, token.slice(1, -1)));
+          nodes.push(h('em', { key }, renderInline(token.slice(1, -1), key + '-e', ctx)));
         } else if (token.startsWith('_') && token.endsWith('_') && token.length > 2) {
-          nodes.push(h('em', { key }, token.slice(1, -1)));
+          nodes.push(h('em', { key }, renderInline(token.slice(1, -1), key + '-e', ctx)));
         } else if (token.startsWith('[')) {
           const link = parseBracketToken(token);
           if (link === null) {
@@ -698,10 +788,10 @@ window.__ModuleLoader__.load({
           }
         } else if (token.startsWith('http')) {
           nodes.push(h('a', { key, href: token, target: '_blank', rel: 'noreferrer noopener', className: 'dr-link' }, token));
-        } else nodes.push(token);
+        } else pushPlain(token);
         cursor = match.index + token.length;
       }
-      if (cursor < text.length) nodes.push(text.slice(cursor));
+      if (cursor < text.length) pushPlain(text.slice(cursor));
       return nodes;
     }
 
@@ -769,6 +859,24 @@ window.__ModuleLoader__.load({
             index += 1;
           }
           out.push(h('blockquote', { key: 'quote-' + index, className: 'dr-quote' }, renderInline(quoteLines.join(' '), 'quote-' + index, ctx)));
+          continue;
+        }
+
+        const task = /^[-+*][ ]+\[([ xX])\][ ]+(.*)$/.exec(trimmed);
+        if (task !== null) {
+          flushList();
+          const done = task[1].toLowerCase() === 'x';
+          const lineNumber = index;
+          out.push(h('div', { key: 'task-' + lineNumber, className: 'dr-taskRow' + (done ? ' dr-taskDone' : '') },
+            h('input', {
+              type: 'checkbox',
+              className: 'dr-taskBox',
+              checked: done,
+              readOnly: !(ctx && typeof ctx.onToggleTask === 'function'),
+              onChange: ctx && typeof ctx.onToggleTask === 'function' ? () => ctx.onToggleTask(lineNumber) : undefined,
+            }),
+            h('span', { className: 'dr-taskText' }, renderInline(task[2], 'task-' + lineNumber, ctx))));
+          index += 1;
           continue;
         }
 
@@ -1126,7 +1234,7 @@ window.__ModuleLoader__.load({
 .dr-modalWide { width: min(900px, 100%); }
 .dr-modalTitle { font-size: 16px; font-weight: 650; margin: 0; }
 .dr-modalActions { display: flex; justify-content: flex-end; gap: 10px; }
-.dr-modalHint { color: var(--dsw-alias-label-secondary); font-size: 12.5px; line-height: 1.65; }
+.dr-modalHint { color: var(--dsw-alias-label-secondary); font-size: 12.5px; line-height: 1.65; white-space: pre-line; }
 
 .dr-palette { display: flex; flex-wrap: wrap; gap: 10px; }
 .dr-color {
@@ -1212,6 +1320,185 @@ window.__ModuleLoader__.load({
 .dr-loading { color: var(--dsw-alias-label-secondary); font-size: 13px; padding: 32px 0; text-align: center; }
 .dr-hstack { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
 .dr-vstack { display: flex; flex-direction: column; gap: 12px; }
+
+/* ---------- 1.6：固定回顾卡片、摘要、话题与精简编辑器 ---------- */
+.dr-builtinBadge { flex: none; display: inline-flex; align-items: center; height: 19px; padding: 0 6px; border-radius: 6px; border: 1px solid var(--dsw-alias-border-l2); color: var(--dsw-alias-label-secondary); font-size: 10.5px; font-weight: 500; line-height: 1; }
+.dr-tag { appearance: none; display: inline-flex; align-items: center; padding: 1px 8px; border-radius: 999px; border: 1px solid transparent; background: color-mix(in srgb, var(--dsw-alias-brand-primary) 10%, transparent); color: var(--dsw-alias-brand-primary); font: inherit; font-size: 12px; line-height: 1.6; font-weight: 500; white-space: nowrap; cursor: pointer; vertical-align: 1px; }
+.dr-tag:hover { background: color-mix(in srgb, var(--dsw-alias-brand-primary) 17%, transparent); }
+.dr-tagStatic { cursor: default; }
+
+.dr-summaryCard { margin-top: 16px; padding: 11px 14px 12px; border-radius: 12px; border: 1px solid color-mix(in srgb, var(--dsw-alias-brand-primary) 24%, var(--dsw-alias-border-l1)); background: color-mix(in srgb, var(--dsw-alias-brand-primary) 5%, var(--dsw-alias-bg-layer-1)); }
+.dr-summaryCard.dr-summaryPending { border-color: var(--dsw-alias-border-l1); background: color-mix(in srgb, var(--dsw-alias-bg-layer-2) 50%, var(--dsw-alias-bg-layer-1)); }
+.dr-summaryCard.dr-summaryManual { border-color: var(--dsw-alias-border-l1); background: color-mix(in srgb, var(--dsw-alias-bg-layer-2) 55%, var(--dsw-alias-bg-layer-1)); }
+.dr-summaryHead { display: flex; align-items: center; justify-content: space-between; gap: 10px; min-height: 26px; }
+.dr-summaryLabel { display: inline-flex; align-items: center; gap: 5px; font-size: 12px; font-weight: 650; color: var(--dsw-alias-brand-primary); }
+.dr-summaryManual .dr-summaryLabel, .dr-summaryPending .dr-summaryLabel { color: var(--dsw-alias-label-secondary); }
+.dr-summaryText { margin-top: 3px; font-size: 14.5px; line-height: 1.72; overflow-wrap: anywhere; }
+.dr-summaryPending .dr-summaryText { color: var(--dsw-alias-label-secondary); }
+.dr-summaryEditBtn { height: 26px; padding: 0 8px; border-radius: 9px; border: 0; background: transparent; color: var(--dsw-alias-label-secondary); display: inline-flex; align-items: center; gap: 4px; font: inherit; font-size: 12px; cursor: pointer; }
+.dr-summaryEditBtn:hover { background: var(--dsw-alias-bg-layer-2); color: var(--dsw-alias-label-primary); }
+
+.dr-entrySummary { display: flex; align-items: flex-start; gap: 8px; padding: 7px 10px 8px; border-radius: 10px; background: color-mix(in srgb, var(--dsw-alias-brand-primary) 5.5%, transparent); font-size: 13.3px; line-height: 1.68; color: var(--dsw-alias-label-primary); }
+.dr-entrySummaryLabel { flex: none; display: inline-flex; align-items: center; gap: 3px; padding-top: 1px; color: var(--dsw-alias-brand-primary); font-size: 11px; font-weight: 650; white-space: nowrap; }
+.dr-entrySummaryText { min-width: 0; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+.dr-entrySummary.dr-entrySummaryManual { background: color-mix(in srgb, var(--dsw-alias-bg-layer-2) 62%, transparent); }
+.dr-entrySummary.dr-entrySummaryManual .dr-entrySummaryLabel, .dr-entrySummary.dr-entrySummaryPending .dr-entrySummaryLabel { color: var(--dsw-alias-label-secondary); }
+.dr-entrySummary.dr-entrySummaryPending { background: color-mix(in srgb, var(--dsw-alias-label-secondary) 8%, transparent); }
+.dr-entrySummary.dr-entrySummaryPending .dr-entrySummaryText { color: var(--dsw-alias-label-secondary); }
+.dr-entryTags { display: flex; gap: 5px; flex-wrap: wrap; margin-left: auto; justify-content: flex-end; }
+
+.dr-taskRow { display: flex; align-items: flex-start; gap: 10px; margin: 5px 0; padding: 7px 10px; border-radius: 10px; }
+.dr-taskRow:hover { background: color-mix(in srgb, var(--dsw-alias-bg-layer-2) 60%, transparent); }
+.dr-taskBox { appearance: none; -webkit-appearance: none; width: 18px; height: 18px; margin: 3px 0 0; flex: none; border: 1.5px solid var(--dsw-alias-border-l2); border-radius: 6px; background: var(--dsw-alias-bg-layer-1); position: relative; cursor: pointer; }
+.dr-taskBox:checked { background: var(--dsw-alias-brand-primary); border-color: var(--dsw-alias-brand-primary); }
+.dr-taskBox:checked::after { content: ''; position: absolute; left: 5px; top: 1.5px; width: 5px; height: 9px; border: solid #fff; border-width: 0 2px 2px 0; transform: rotate(45deg); }
+.dr-taskText { font-size: 15px; line-height: 1.7; }
+.dr-taskDone .dr-taskText { color: var(--dsw-alias-label-secondary); text-decoration: line-through; text-decoration-color: color-mix(in srgb, var(--dsw-alias-label-secondary) 55%, transparent); }
+.dr-readerTools { display: flex; align-items: center; gap: 8px; margin-top: 14px; padding: 8px 10px; border-radius: 11px; background: color-mix(in srgb, var(--dsw-alias-brand-primary) 5%, transparent); border: 1px solid color-mix(in srgb, var(--dsw-alias-brand-primary) 14%, transparent); color: var(--dsw-alias-label-secondary); font-size: 12.5px; }
+
+/* fixed bottom review card on overview */
+.dr-reviewDock { flex: none; padding: 10px 32px 14px; border-top: 1px solid var(--dsw-alias-border-l1); background: color-mix(in srgb, var(--dsw-alias-bg-base) 86%, var(--dsw-alias-bg-layer-1)); }
+.dr-reviewInner { max-width: 916px; margin: 0 auto; }
+.dr-reviewCard { display: flex; align-items: center; gap: 18px; padding: 13px 14px 13px 18px; border-radius: 16px; border: 1px solid color-mix(in srgb, var(--dsw-alias-brand-primary) 24%, var(--dsw-alias-border-l1)); background: var(--dsw-alias-bg-layer-1); }
+.dr-reviewMain { flex: 1; min-width: 0; }
+.dr-reviewKicker { display: flex; align-items: center; gap: 7px; font-size: 11.5px; color: var(--dsw-alias-label-secondary); line-height: 1.4; }
+.dr-reviewKicker .dr-reviewLabel { color: var(--dsw-alias-brand-primary); font-weight: 650; display: inline-flex; align-items: center; gap: 4px; }
+.dr-reviewDivider { width: 1px; height: 10px; background: var(--dsw-alias-border-l2); }
+.dr-reviewSrc { display: inline-flex; align-items: center; gap: 5px; }
+.dr-reviewTitleRow { display: flex; align-items: center; gap: 7px; margin-top: 3px; min-width: 0; }
+.dr-reviewTitle { font-size: 14px; font-weight: 650; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.dr-reviewSummary { margin: 3px 0 0; color: var(--dsw-alias-label-secondary); font-size: 13.3px; line-height: 1.62; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+.dr-reviewActions { flex: none; display: flex; align-items: center; gap: 3px; }
+.dr-reviewBtn { appearance: none; border: 0; background: transparent; display: inline-flex; align-items: center; gap: 5px; height: 30px; padding: 0 9px; border-radius: 10px; color: var(--dsw-alias-label-secondary); font: inherit; font-size: 12.5px; white-space: nowrap; cursor: pointer; }
+.dr-reviewBtn:hover { background: var(--dsw-alias-bg-layer-2); color: var(--dsw-alias-label-primary); }
+.dr-reviewBtn:disabled { opacity: .55; cursor: default; }
+.dr-reviewOpen { color: var(--dsw-alias-brand-primary); background: color-mix(in srgb, var(--dsw-alias-brand-primary) 10%, transparent); padding: 0 11px; font-weight: 550; margin-left: 4px; }
+
+/* folder search panel + topic line */
+.dr-searchPanel { background: var(--dsw-alias-bg-layer-1); border: 1px solid var(--dsw-alias-border-l1); border-radius: 16px; padding: 12px 14px 10px; margin-bottom: 18px; }
+.dr-searchRowNew { display: flex; align-items: center; gap: 10px; }
+.dr-searchField { flex: 1; min-width: 0; display: flex; align-items: center; gap: 8px; height: 40px; padding: 0 11px; border: 1px solid var(--dsw-alias-border-l1); border-radius: 11px; background: var(--dsw-alias-bg-base); color: var(--dsw-alias-label-secondary); }
+.dr-searchField:focus-within { border-color: color-mix(in srgb, var(--dsw-alias-brand-primary) 65%, var(--dsw-alias-border-l1)); background: var(--dsw-alias-bg-layer-1); box-shadow: 0 0 0 3px color-mix(in srgb, var(--dsw-alias-brand-primary) 10%, transparent); }
+.dr-searchFieldInput { flex: 1; min-width: 0; height: 100%; border: 0; outline: 0; background: transparent; color: var(--dsw-alias-label-primary); font: inherit; font-size: 13.8px; }
+.dr-searchFieldInput::placeholder { color: color-mix(in srgb, var(--dsw-alias-label-secondary) 75%, transparent); }
+.dr-searchClear { appearance: none; border: 0; background: transparent; width: 24px; height: 24px; border-radius: 50%; color: var(--dsw-alias-label-secondary); cursor: pointer; }
+.dr-searchClear:hover { background: var(--dsw-alias-bg-layer-2); }
+.dr-scopeNew { display: inline-flex; flex: none; padding: 3px; gap: 1px; border-radius: 11px; background: var(--dsw-alias-bg-layer-2); }
+.dr-scopeNewBtn { appearance: none; border: 0; background: transparent; height: 28px; padding: 0 11px; border-radius: 8px; color: var(--dsw-alias-label-secondary); font: inherit; font-size: 12.5px; white-space: nowrap; cursor: pointer; }
+.dr-scopeNewBtn.dr-scopeOn { background: var(--dsw-alias-bg-layer-1); color: var(--dsw-alias-label-primary); font-weight: 600; }
+.dr-tagLine { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-top: 9px; min-height: 26px; padding: 0 2px; }
+.dr-tagLineLabel { font-size: 11.5px; color: var(--dsw-alias-label-secondary); margin-right: 2px; }
+.dr-tagLine .dr-tag { height: 24px; padding: 0 8px; }
+.dr-tagLineCount { opacity: .62; font-weight: 400; margin-left: 2px; }
+.dr-tagLineSpacer { flex: 1; min-width: 4px; }
+.dr-aiBtn { appearance: none; height: 28px; padding: 0 10px; border-radius: 9px; display: inline-flex; align-items: center; gap: 5px; font: inherit; font-size: 12.5px; font-weight: 550; color: var(--dsw-alias-brand-primary); background: color-mix(in srgb, var(--dsw-alias-brand-primary) 10%, transparent); border: 1px solid color-mix(in srgb, var(--dsw-alias-brand-primary) 24%, transparent); white-space: nowrap; cursor: pointer; }
+.dr-aiBtn:hover { background: color-mix(in srgb, var(--dsw-alias-brand-primary) 17%, transparent); }
+.dr-resultInfo { color: var(--dsw-alias-label-secondary); font-size: 12.5px; margin: 2px 2px 13px; }
+.dr-resultInfo strong { color: var(--dsw-alias-label-primary); }
+.dr-hitFolder { display: inline-flex; align-items: center; gap: 5px; }
+.dr-hitTitle { font-size: 14.5px; font-weight: 650; color: var(--dsw-alias-label-primary); margin-bottom: 3px; }
+.dr-hitTags { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 8px; }
+.dr-hit { background: var(--dsw-alias-bg-layer-1); }
+.dr-hit:hover { background: var(--dsw-alias-bg-layer-2); }
+
+/* compact editor */
+.dr-editor.dr-editorCompact { max-width: 900px; gap: 0; }
+.dr-editorCard { position: relative; display: flex; flex-direction: column; min-height: calc(100vh - 150px); background: var(--dsw-alias-bg-layer-1); border: 1px solid var(--dsw-alias-border-l1); border-radius: 16px; }
+.dr-editorMeta { display: flex; align-items: center; gap: 12px; padding: 18px 20px 12px 22px; flex: none; }
+.dr-dateInput { height: 32px; width: 132px; flex: none; padding: 0 9px; border-radius: 10px; border: 1px solid transparent; background: var(--dsw-alias-bg-layer-2); font: inherit; font-size: 12.5px; color: var(--dsw-alias-label-secondary); outline: none; }
+.dr-dateInput:focus { border-color: var(--dsw-alias-brand-primary); color: var(--dsw-alias-label-primary); }
+.dr-titleInput { flex: 1; min-width: 0; height: 38px; border: 0; outline: 0; background: transparent; padding: 0; font: inherit; font-size: 21px; font-weight: 650; letter-spacing: -.015em; color: var(--dsw-alias-label-primary); }
+.dr-titleInput::placeholder { color: color-mix(in srgb, var(--dsw-alias-label-secondary) 70%, transparent); }
+.dr-editorToolbar { display: flex; align-items: center; gap: 2px; flex-wrap: wrap; padding: 7px 12px; min-height: 47px; border-top: 1px solid var(--dsw-alias-border-l1); border-bottom: 1px solid var(--dsw-alias-border-l1); background: color-mix(in srgb, var(--dsw-alias-bg-base) 40%, var(--dsw-alias-bg-layer-1)); flex: none; }
+.dr-toolBtn { appearance: none; display: inline-flex; align-items: center; gap: 5px; height: 31px; padding: 0 9px; border-radius: 9px; color: var(--dsw-alias-label-secondary); font: inherit; font-size: 12.5px; white-space: nowrap; border: 1px solid transparent; background: transparent; cursor: pointer; }
+.dr-toolBtn:hover { background: var(--dsw-alias-bg-layer-1); color: var(--dsw-alias-brand-primary); border-color: var(--dsw-alias-border-l1); }
+.dr-toolSep { width: 1px; height: 18px; background: var(--dsw-alias-border-l1); margin: 0 6px; flex: none; }
+.dr-editorCount { margin-left: auto; padding: 0 4px 0 8px; color: var(--dsw-alias-label-secondary); font-size: 12px; white-space: nowrap; }
+.dr-sectionToggle { appearance: none; height: 30px; padding: 0 9px; border-radius: 9px; border: 1px solid var(--dsw-alias-border-l1); background: var(--dsw-alias-bg-layer-1); display: inline-flex; align-items: center; gap: 6px; font: inherit; font-size: 12.5px; color: var(--dsw-alias-label-primary); white-space: nowrap; margin-left: 6px; cursor: pointer; }
+.dr-sectionToggle:hover, .dr-sectionToggle.dr-on { border-color: color-mix(in srgb, var(--dsw-alias-brand-primary) 30%, var(--dsw-alias-border-l1)); background: color-mix(in srgb, var(--dsw-alias-brand-primary) 8%, transparent); color: var(--dsw-alias-brand-primary); }
+.dr-editorArea { flex: 1; width: 100%; min-height: 380px; border: 0; outline: 0; resize: none; background: transparent; color: var(--dsw-alias-label-primary); padding: 18px 24px 24px; font-family: ui-monospace, SFMono-Regular, "Cascadia Mono", Consolas, monospace; font-size: 13.5px; line-height: 1.85; tab-size: 2; border-radius: 0 0 16px 16px; box-sizing: border-box; }
+.dr-toolPopover { position: absolute; z-index: 70; background: var(--dsw-alias-bg-overlay); border: 1px solid var(--dsw-alias-border-l1); border-radius: 14px; box-shadow: 0 18px 50px rgba(32, 36, 58, .14); padding: 14px; }
+.dr-sectionPop { right: 16px; top: 100px; width: 440px; max-width: calc(100% - 32px); }
+.dr-topicPop { left: 50%; top: 100px; transform: translateX(-50%); width: 336px; max-width: calc(100% - 32px); }
+.dr-popTitle { font-size: 13.5px; font-weight: 650; margin-bottom: 10px; display: flex; align-items: center; gap: 6px; }
+.dr-sectionList { display: flex; flex-direction: column; gap: 6px; max-height: 270px; overflow-y: auto; }
+.dr-secRow { display: flex; align-items: center; gap: 7px; }
+.dr-dragHandle { color: var(--dsw-alias-label-secondary); width: 18px; text-align: center; cursor: grab; flex: none; user-select: none; }
+.dr-secInput, .dr-secAddInput, .dr-topicSearch { height: 32px; border: 1px solid var(--dsw-alias-border-l1); border-radius: 9px; background: var(--dsw-alias-bg-layer-1); padding: 0 10px; font: inherit; font-size: 13px; color: var(--dsw-alias-label-primary); outline: 0; }
+.dr-secInput { flex: 1; min-width: 0; }
+.dr-secInput:focus, .dr-secAddInput:focus, .dr-topicSearch:focus { border-color: var(--dsw-alias-brand-primary); }
+.dr-secRemove { appearance: none; border: 0; background: transparent; width: 28px; height: 28px; border-radius: 8px; color: var(--dsw-alias-label-secondary); cursor: pointer; }
+.dr-secRemove:hover { background: var(--dsw-alias-bg-layer-2); color: var(--dsw-alias-state-error-primary); }
+.dr-addSectionRow { display: flex; gap: 7px; margin-top: 9px; }
+.dr-secAddInput { flex: 1; min-width: 0; }
+.dr-popDivider { height: 1px; background: var(--dsw-alias-border-l1); margin: 13px 0 11px; }
+.dr-popActions { display: flex; gap: 7px; flex-wrap: wrap; align-items: center; }
+.dr-templateSelect { height: 32px; border: 1px solid var(--dsw-alias-border-l1); border-radius: 9px; background: var(--dsw-alias-bg-layer-1); padding: 0 8px; font: inherit; font-size: 12.5px; outline: 0; min-width: 0; flex: 1; max-width: 190px; color: var(--dsw-alias-label-primary); }
+.dr-topicSearch { width: 100%; box-sizing: border-box; height: 34px; font-size: 13px; }
+.dr-topicSuggest { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 11px; max-height: 190px; overflow-y: auto; }
+.dr-topicSuggest .dr-tag { height: 26px; padding: 2px 10px; }
+.dr-topicEmpty { color: var(--dsw-alias-label-secondary); font-size: 12px; padding: 6px 1px 0; }
+
+/* dialogs: summary / settings / AI topics */
+.dr-modalHead { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; margin-bottom: 14px; }
+.dr-modalSub { color: var(--dsw-alias-label-secondary); font-size: 12.5px; line-height: 1.65; margin-top: 4px; }
+.dr-textarea { width: 100%; box-sizing: border-box; min-height: 122px; resize: vertical; border: 1px solid var(--dsw-alias-border-l2); border-radius: 11px; background: var(--dsw-alias-bg-layer-1); color: var(--dsw-alias-label-primary); font: inherit; font-size: 14px; line-height: 1.75; padding: 9px 11px; outline: 0; }
+.dr-textarea:focus { border-color: var(--dsw-alias-brand-primary); }
+.dr-toggle { width: 40px; height: 24px; border-radius: 999px; background: var(--dsw-alias-border-l2); position: relative; flex: none; border: 0; cursor: pointer; transition: background 170ms ease; }
+.dr-toggle::after { content: ''; position: absolute; left: 3px; top: 3px; width: 18px; height: 18px; border-radius: 50%; background: #fff; transition: transform 170ms ease; }
+.dr-toggle.dr-on { background: var(--dsw-alias-brand-primary); }
+.dr-toggle.dr-on::after { transform: translateX(16px); }
+.dr-settingsRow { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 12px 0 14px; border-bottom: 1px solid var(--dsw-alias-border-l1); margin-bottom: 14px; }
+.dr-settingsTitle { font-size: 13.5px; font-weight: 600; }
+.dr-settingsSub { color: var(--dsw-alias-label-secondary); font-size: 12px; margin-top: 2px; }
+.dr-settingsHead { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 9px; }
+.dr-linkBtn { appearance: none; border: 0; background: transparent; color: var(--dsw-alias-brand-primary); font: inherit; font-size: 12.5px; padding: 2px 5px; border-radius: 6px; cursor: pointer; }
+.dr-linkBtn:hover { background: color-mix(in srgb, var(--dsw-alias-brand-primary) 10%, transparent); }
+.dr-folderOpts { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+.dr-folderOpts.dr-disabled { opacity: .48; pointer-events: none; }
+.dr-folderOpt { display: flex; align-items: center; gap: 8px; width: 100%; height: 34px; padding: 0 9px; border-radius: 9px; border: 1px solid transparent; background: transparent; text-align: left; font: inherit; font-size: 13px; color: var(--dsw-alias-label-primary); cursor: pointer; }
+.dr-folderOpt:hover { background: var(--dsw-alias-bg-layer-2); }
+.dr-folderOpt.dr-selected { background: color-mix(in srgb, var(--dsw-alias-brand-primary) 5%, transparent); }
+.dr-optCheck { width: 16px; height: 16px; border-radius: 5px; border: 1.5px solid var(--dsw-alias-border-l2); display: inline-flex; align-items: center; justify-content: center; color: #fff; flex: none; margin-left: auto; }
+.dr-folderOpt.dr-selected .dr-optCheck { background: var(--dsw-alias-brand-primary); border-color: var(--dsw-alias-brand-primary); }
+.dr-aiProgress { display: flex; flex-direction: column; align-items: center; gap: 12px; padding: 38px 0 32px; color: var(--dsw-alias-label-secondary); font-size: 13px; }
+.dr-progressBar { width: 200px; height: 4px; border-radius: 99px; background: var(--dsw-alias-bg-layer-2); overflow: hidden; }
+.dr-progressBar span { display: block; height: 100%; background: var(--dsw-alias-brand-primary); transition: width 120ms linear; }
+.dr-aiSummaryLine { display: flex; align-items: center; gap: 7px; color: var(--dsw-alias-label-secondary); font-size: 12.5px; margin-bottom: 9px; }
+.dr-aiPlan { margin-bottom: 11px; padding: 9px 11px 10px; border-radius: 10px; background: color-mix(in srgb, var(--dsw-alias-brand-primary) 5%, transparent); }
+.dr-aiPlanTitle { font-size: 12px; font-weight: 600; color: var(--dsw-alias-label-primary); margin-bottom: 6px; }
+.dr-aiPlanChips { display: flex; flex-wrap: wrap; gap: 5px; }
+.dr-aiPlanChips .dr-tag { font-size: 11.5px; padding: 1px 7px; }
+.dr-aiList { border-top: 1px solid var(--dsw-alias-border-l1); max-height: 390px; overflow-y: auto; padding-right: 3px; }
+.dr-aiItem { display: flex; align-items: flex-start; gap: 10px; padding: 12px 1px 12px 0; border-bottom: 1px solid var(--dsw-alias-border-l1); }
+.dr-aiItem.dr-off .dr-aiItemMain { opacity: .45; }
+.dr-aiCheck { appearance: none; -webkit-appearance: none; width: 17px; height: 17px; margin: 3px 0 0; flex: none; border-radius: 5px; border: 1.5px solid var(--dsw-alias-border-l2); background: var(--dsw-alias-bg-layer-1); position: relative; cursor: pointer; }
+.dr-aiCheck:checked { background: var(--dsw-alias-brand-primary); border-color: var(--dsw-alias-brand-primary); }
+.dr-aiCheck:checked::after { content: ''; position: absolute; left: 4.2px; top: 1px; width: 4.5px; height: 8px; border: solid #fff; border-width: 0 1.8px 1.8px 0; transform: rotate(45deg); }
+.dr-aiItemMain { flex: 1; min-width: 0; }
+.dr-aiMeta { display: flex; align-items: center; gap: 7px; color: var(--dsw-alias-label-secondary); font-size: 11.5px; flex-wrap: wrap; }
+.dr-aiTitle { font-size: 13.8px; font-weight: 600; margin-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.dr-aiExcerpt { color: var(--dsw-alias-label-secondary); font-size: 12.2px; line-height: 1.6; margin-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.dr-aiOldTags { margin-top: 6px; color: var(--dsw-alias-label-secondary); font-size: 12px; line-height: 1.6; overflow-wrap: anywhere; }
+.dr-aiTags { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 7px; }
+.dr-aiChip { display: inline-flex; align-items: center; gap: 2px; height: 24px; padding: 0 4px 0 8px; border-radius: 999px; background: color-mix(in srgb, var(--dsw-alias-brand-primary) 10%, transparent); color: var(--dsw-alias-brand-primary); font-size: 12px; }
+.dr-aiChipX { appearance: none; border: 0; background: transparent; width: 18px; height: 18px; border-radius: 50%; color: inherit; cursor: pointer; opacity: .65; }
+.dr-aiChipX:hover { background: color-mix(in srgb, var(--dsw-alias-brand-primary) 15%, transparent); opacity: 1; }
+.dr-aiDone { display: flex; flex-direction: column; align-items: center; text-align: center; padding: 26px 12px 8px; }
+.dr-doneIcon { width: 46px; height: 46px; border-radius: 14px; background: color-mix(in srgb, var(--dsw-alias-brand-primary) 10%, transparent); color: var(--dsw-alias-brand-primary); display: flex; align-items: center; justify-content: center; margin-bottom: 13px; font-size: 24px; }
+.dr-doneTitle { font-size: 15px; font-weight: 650; }
+.dr-doneText { color: var(--dsw-alias-label-secondary); font-size: 12.8px; line-height: 1.65; margin-top: 5px; max-width: 420px; }
+.dr-aiTopics { display: flex; flex-wrap: wrap; justify-content: center; gap: 6px; margin-top: 16px; max-width: 520px; }
+.dr-vocabGroup { margin-bottom: 14px; }
+.dr-vocabChips { display: flex; flex-wrap: wrap; gap: 6px; }
+.dr-vocabAdd { display: flex; gap: 8px; align-items: center; margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--dsw-alias-border-l1); }
+.dr-vocabAdd .dr-input { flex: 1; min-width: 0; height: 34px; padding: 0 10px; }
+.dr-vocabAdd .dr-select { width: 90px; flex: none; height: 34px; padding: 0 8px; }
+@media (max-width: 1100px) {
+  .dr-reviewDock { padding-left: 24px; padding-right: 24px; }
+  .dr-reviewCard { flex-wrap: wrap; gap: 10px 14px; }
+  .dr-reviewActions { width: 100%; justify-content: flex-end; border-top: 1px solid var(--dsw-alias-border-l1); padding-top: 8px; }
+}
 `;
 
     /* ---------------------------------------------------------------- */
@@ -1283,11 +1570,13 @@ window.__ModuleLoader__.load({
 
     function highlightSnippet(text, query) {
       const source = String(text || '');
-      const needle = String(query || '').trim();
-      if (needle === '') return source;
-      const parts = source.split(new RegExp('(' + escapeRegExp(needle) + ')', 'gi'));
+      const words = String(query || '').trim().split(/\s+/).filter(word => word !== '' && !word.startsWith('@'));
+      if (words.length === 0) return source;
+      const pattern = words.slice().sort((a, b) => b.length - a.length).map(escapeRegExp).join('|');
+      const lowered = new Set(words.map(word => word.toLowerCase()));
+      const parts = source.split(new RegExp('(' + pattern + ')', 'gi'));
       return parts.map((part, index) =>
-        part.toLowerCase() === needle.toLowerCase()
+        lowered.has(part.toLowerCase())
           ? h('mark', { key: 'm-' + index, className: 'dr-mark' }, part)
           : part);
     }
@@ -1297,7 +1586,7 @@ window.__ModuleLoader__.load({
     /* ---------------------------------------------------------------- */
 
     const PALETTE = ['#6C8EBF', '#B8865B', '#7FA05B', '#A06B9F', '#C97B63', '#5FA3A6', '#8C8C99', '#C2A24A', '#6F8FB8', '#9B7B6B', '#6BA292', '#A8627B'];
-    const DEFAULT_SECTIONS = ['今日学习与总结', '今日感恩和收获', '明日时间规划', 'DDL'];
+    const DEFAULT_SECTIONS = ['今天怎么样', '今天发生了什么', '值得记住的', '明天先做什么', '待办'];
 
     function TemplateEditor(props) {
       const [sections, setSections] = useState(props.sections);
@@ -1350,7 +1639,7 @@ window.__ModuleLoader__.load({
               h('input', {
                 className: 'dr-input',
                 value: section.name,
-                placeholder: '板块名，例如「今日学习与总结」',
+                placeholder: '板块名，例如「今天发生了什么」',
                 onChange: event => rename(index, event.target.value),
               }),
               h('button', {
@@ -1507,6 +1796,7 @@ window.__ModuleLoader__.load({
           { className: 'dr-cardHead' },
           colorDot(folder.color),
           h('span', { className: 'dr-cardName' }, folder.name),
+          folder.builtin === true ? h('span', { className: 'dr-builtinBadge' }, '内置') : null,
         ),
         h(
           'div',
@@ -1592,9 +1882,60 @@ window.__ModuleLoader__.load({
       );
     }
 
+    function ReviewDock(props) {
+      const entry = props.entry;
+      if (!entry) return null;
+      const folder = (props.folders || []).find(item => item.name === entry.folder) || { color: '#8C8C99' };
+      const pending = entry.summaryPending === true;
+      const text = summaryTextOf(entry) || entry.excerpt || '这篇还没有摘要。';
+      const tags = (Array.isArray(entry.tags) ? entry.tags : tagsFromBody(entry.body || '')).slice(0, 2);
+      return h(
+        'div',
+        { className: 'dr-reviewDock' },
+        h(
+          'div',
+          { className: 'dr-reviewInner' },
+          h(
+            'div',
+            { className: 'dr-reviewCard' },
+            h(
+              'div',
+              { className: 'dr-reviewMain' },
+              h(
+                'div',
+                { className: 'dr-reviewKicker' },
+                h('span', { className: 'dr-reviewLabel' }, '✦ 今日回看'),
+                h('span', { className: 'dr-reviewDivider' }),
+                h('span', { className: 'dr-reviewSrc' }, h('span', { className: 'dr-dot', style: { background: folder.color } }), entry.folder),
+                h('span', null, '·'),
+                h('span', null, entry.date),
+              ),
+              h(
+                'div',
+                { className: 'dr-reviewTitleRow' },
+                h('span', { className: 'dr-reviewTitle' }, entry.title || groupTitle(entry.date)),
+                tags.map(tag => h('span', { key: tag, className: 'dr-tag dr-tagStatic' }, '@' + tag)),
+              ),
+              h('p', { className: 'dr-reviewSummary' }, text),
+            ),
+            h(
+              'div',
+              { className: 'dr-reviewActions' },
+              h('button', { type: 'button', className: 'dr-reviewBtn', onClick: props.onNext, disabled: props.loading === true, title: '换一篇' }, '⇄ 换一篇'),
+              h('button', { type: 'button', className: 'dr-reviewBtn', onClick: () => props.onEditSummary(entry), disabled: pending, title: '自己改摘要，或让 AI 重写' }, '✎ 修改摘要'),
+              h('button', { type: 'button', className: 'dr-reviewBtn dr-reviewOpen', onClick: () => props.onOpen(entry) }, '打开原文 →'),
+            ),
+          ),
+        ),
+      );
+    }
+
     function Overview(props) {
       const data = props.data;
       return h(
+        React.Fragment,
+        null,
+        h(
         'div',
         { className: 'dr-scroll' },
         h(
@@ -1613,7 +1954,14 @@ window.__ModuleLoader__.load({
                   : '共 ' + data.stats.total + ' 篇 · 本月 ' + data.stats.monthEntries + ' 篇 / ' + data.stats.monthDays + ' 天' +
                     (typeof data.stats.streak === 'number' && data.stats.streak > 0 ? ' · 连续 ' + data.stats.streak + ' 天' : '')),
             ),
-            h('button', { type: 'button', className: 'dr-btn dr-btnPrimary', onClick: props.onCreate }, '+ 新建文件夹'),
+            h(
+              'div',
+              { className: 'dr-hstack' },
+              h('button', { type: 'button', className: 'dr-btn dr-btnQuiet', onClick: props.onSettings, title: '回顾设置' }, '⚙ 回顾设置'),
+              h('button', { type: 'button', className: 'dr-btn', onClick: props.onBackfillSummaries, title: '给还没有 AI 摘要的旧 Markdown 补摘要' }, '✦ 补全旧摘要'),
+              h('button', { type: 'button', className: 'dr-btn', onClick: props.onAiTopics }, '✦ 整理话题'),
+              h('button', { type: 'button', className: 'dr-btn dr-btnPrimary', onClick: props.onCreate }, '+ 新建文件夹'),
+            ),
           ),
           props.error === '' ? null : h('div', { className: 'dr-error' }, props.error),
           props.loading && data === null
@@ -1642,6 +1990,15 @@ window.__ModuleLoader__.load({
                     })),
                 ),
         ),
+        ),
+        h(ReviewDock, {
+          entry: props.reviewEntry,
+          folders: data === null ? [] : data.folders,
+          loading: props.reviewLoading,
+          onNext: props.onNextReview,
+          onEditSummary: props.onEditSummary,
+          onOpen: props.onOpenReview,
+        }),
       );
     }
 
@@ -1743,6 +2100,8 @@ window.__ModuleLoader__.load({
     function EntryCard(props) {
       const entry = props.entry;
       const label = relativeLabel(entry.date);
+      const summary = summaryTextOf(entry);
+      const tags = Array.isArray(entry.tags) ? entry.tags : tagsFromBody(entry.body || '');
       return h(
         'button',
         { type: 'button', className: 'dr-entry', onClick: () => props.onOpen(entry) },
@@ -1755,20 +2114,32 @@ window.__ModuleLoader__.load({
           h('span', { className: 'dr-spacer' }),
           h('span', { className: 'dr-entryTime' }, timeOf(entry.created) || timeOf(entry.updated)),
         ),
+        summary === '' ? null : h(
+          'div',
+          { className: 'dr-entrySummary' + (entry.summarySource === 'user' ? ' dr-entrySummaryManual' : '') + (entry.summaryPending ? ' dr-entrySummaryPending' : '') },
+          h('span', { className: 'dr-entrySummaryLabel' }, (entry.summarySource === 'user' ? '✎ ' : '✦ ') + summaryLabelOf(entry)),
+          h('span', { className: 'dr-entrySummaryText' }, summary),
+        ),
         h('div', { className: 'dr-entryBody' }, entry.excerpt || '（空）'),
-        h('div', { className: 'dr-entryTime' }, entry.words + ' 字 · ' + entry.sections.length + ' 个板块'),
+        h(
+          'div',
+          { className: 'dr-hstack', style: { gap: '8px' } },
+          h('span', { className: 'dr-entryTime' }, entry.words + ' 字 · ' + entry.sections.length + ' 个板块'),
+          tags.length > 0 ? h('span', { className: 'dr-entryTags' }, tags.slice(0, 4).map(tag => h('span', { key: tag, className: 'dr-tag dr-tagStatic' }, '@' + tag))) : null,
+        ),
       );
     }
 
-    function FolderView(props) {
+    function FolderViewLegacy(props) {
       const folder = props.folder;
       const [entries, setEntries] = useState(null);
       const [loading, setLoading] = useState(true);
       const [error, setError] = useState('');
-      const [query, setQuery] = useState('');
-      const [scope, setScope] = useState('folder');
+      const [query, setQuery] = useState(typeof props.initialQuery === 'string' ? props.initialQuery : '');
+      const [scope, setScope] = useState(props.initialScope === 'all' ? 'all' : 'folder');
       const [hits, setHits] = useState(null);
       const [searching, setSearching] = useState(false);
+      const [topicsExpanded, setTopicsExpanded] = useState(false);
       const [calendarOpen, setCalendarOpen] = useState(false);
       const [calendarMonth, setCalendarMonth] = useState(() => todayKey().slice(0, 7));
       const [calendarDays, setCalendarDays] = useState({});
@@ -2002,6 +2373,275 @@ window.__ModuleLoader__.load({
       );
     }
 
+    function FolderView(props) {
+      const folder = props.folder;
+      const builtin = folder.builtin === true;
+      const [entries, setEntries] = useState(null);
+      const [loading, setLoading] = useState(true);
+      const [error, setError] = useState('');
+      const [query, setQuery] = useState(typeof props.initialQuery === 'string' ? props.initialQuery : '');
+      const [scope, setScope] = useState(props.initialScope === 'all' ? 'all' : 'folder');
+      const [hits, setHits] = useState(null);
+      const [searching, setSearching] = useState(false);
+      const [topicsExpanded, setTopicsExpanded] = useState(false);
+      const [calendarOpen, setCalendarOpen] = useState(false);
+      const [calendarMonth, setCalendarMonth] = useState(() => todayKey().slice(0, 7));
+      const [calendarDays, setCalendarDays] = useState({});
+      const [flashDate, setFlashDate] = useState(null);
+      const [noticeVisible, setNoticeVisible] = useState(() => {
+        try {
+          return !builtin && window.localStorage.getItem('dsh-daily-review:template-notice') !== '1';
+        } catch {
+          return !builtin;
+        }
+      });
+      const groupRefs = useRef({});
+      const searchRef = useRef(null);
+
+      function dismissNotice() {
+        setNoticeVisible(false);
+        try {
+          window.localStorage.setItem('dsh-daily-review:template-notice', '1');
+        } catch {
+          /* private mode */
+        }
+      }
+
+      const load = useCallback(async (silent) => {
+        if (silent !== true) setLoading(true);
+        setError('');
+        try {
+          const payload = await get('entries', { folder: folder.name });
+          setEntries(payload.entries);
+        } catch (failure) {
+          setError(failure.message);
+        } finally {
+          if (silent !== true) setLoading(false);
+        }
+      }, [folder.name]);
+
+      useEffect(() => { void load(); }, [load]);
+
+      useEffect(() => {
+        if (entries !== null && entries.some(entry => entry.summaryPending === true)) {
+          const timer = setTimeout(() => { void load(true); }, 1300);
+          return () => clearTimeout(timer);
+        }
+        return undefined;
+      }, [entries, load]);
+
+      useEffect(() => {
+        const needle = query.trim();
+        if (needle === '') {
+          setHits(null);
+          setSearching(false);
+          return undefined;
+        }
+        setSearching(true);
+        const timer = setTimeout(async () => {
+          try {
+            const payload = await get('search', {
+              q: needle,
+              folder: folder.name,
+              scope: scope === 'all' ? 'all' : 'folder',
+            });
+            setHits(payload.hits);
+          } catch (failure) {
+            setError(failure.message);
+            setHits([]);
+          } finally {
+            setSearching(false);
+          }
+        }, 220);
+        return () => clearTimeout(timer);
+      }, [query, scope, folder.name]);
+
+      useEffect(() => {
+        if (!calendarOpen) return undefined;
+        let live = true;
+        get('calendar', { folder: folder.name, month: calendarMonth })
+          .then(payload => { if (live) setCalendarDays(payload.days || {}); })
+          .catch(() => { if (live) setCalendarDays({}); });
+        return () => { live = false; };
+      }, [calendarOpen, calendarMonth, folder.name]);
+
+      useEffect(() => {
+        if (flashDate === null) return undefined;
+        const target = groupRefs.current[flashDate];
+        if (target !== undefined && target !== null && typeof target.scrollIntoView === 'function') {
+          target.scrollIntoView({ block: 'center', behavior: 'smooth' });
+        }
+        const timer = setTimeout(() => setFlashDate(null), 1600);
+        return () => clearTimeout(timer);
+      }, [flashDate, entries]);
+
+      useEffect(() => {
+        function onKey(event) {
+          if (event.key === '/' && searchRef.current !== null && !(event.target instanceof HTMLInputElement) && !(event.target instanceof HTMLTextAreaElement)) {
+            event.preventDefault();
+            searchRef.current.focus();
+          }
+          if (event.key === 'Escape' && searchRef.current !== null && document.activeElement === searchRef.current) {
+            setQuery('');
+            searchRef.current.blur();
+          }
+        }
+        document.addEventListener('keydown', onKey);
+        return () => document.removeEventListener('keydown', onKey);
+      }, []);
+
+      const tagCounts = new Map();
+      for (const entry of entries || []) for (const tag of (Array.isArray(entry.tags) ? entry.tags : tagsFromBody(entry.body || ''))) tagCounts.set(tag, (tagCounts.get(tag) || 0) + 1);
+      const tagList = Array.from(tagCounts.entries()).map(([name, count]) => ({ name, count })).sort((a, b) => b.count - a.count || a.name.localeCompare(b.name, 'zh'));
+      const visibleTags = topicsExpanded ? tagList : tagList.slice(0, 8);
+      const groups = entries === null ? [] : groupEntries(entries);
+      const todayHasEntry = entries !== null && entries.some(entry => entry.date === todayKey());
+      const scopeText = scope === 'all' ? '全部文件夹' : '「' + folder.name + '」';
+
+      function jumpToToday() {
+        if (todayHasEntry) { setFlashDate(todayKey()); return; }
+        props.onNew(todayKey());
+      }
+      function pickDay(day, count) {
+        setCalendarOpen(false);
+        if (count > 0) setFlashDate(day);
+        else props.onNew(day);
+      }
+      function searchForTag(tag) {
+        setQuery('@' + tag);
+        setScope('all');
+        if (searchRef.current !== null) searchRef.current.focus();
+      }
+
+      return h(
+        React.Fragment,
+        null,
+        h(
+          'div',
+          { className: 'dr-topbar' },
+          h('button', { type: 'button', className: 'dr-iconBtn', title: '返回文件夹总览', onClick: props.onBack }, '←'),
+          h('div', { className: 'dr-topbarMain' },
+            colorDot(folder.color),
+            h('h1', { className: 'dr-title' }, folder.name),
+            builtin ? h('span', { className: 'dr-builtinBadge' }, '内置') : null,
+            h('span', { className: 'dr-sub' }, entries === null ? '' : entries.length + ' 篇'),
+          ),
+          h('span', { className: 'dr-spacer' }),
+          builtin ? null : h('button', { type: 'button', className: 'dr-btn', onClick: jumpToToday }, '今天'),
+          builtin ? null : h(
+            'div',
+            { className: 'dr-calendar' },
+            h('button', { type: 'button', className: 'dr-iconBtn', title: '按日期跳转', onClick: () => setCalendarOpen(value => !value) }, '🗓'),
+            calendarOpen ? h(CalendarPopover, { month: calendarMonth, days: calendarDays, onMonthChange: setCalendarMonth, onPick: pickDay, onClose: () => setCalendarOpen(false) }) : null,
+          ),
+          builtin ? null : h(FolderMenuButton, {
+            onAction: kind => {
+              if (kind === 'export') { props.onExport(folder); return; }
+              props.onFolderAction(kind);
+            },
+          }),
+          builtin ? null : h('button', { type: 'button', className: 'dr-btn dr-btnPrimary', onClick: () => props.onNew(todayKey()) }, '+ 新建'),
+        ),
+        h(
+          'div',
+          { className: 'dr-scroll' },
+          h(
+            'div',
+            { className: 'dr-page' },
+            error === '' ? null : h('div', { className: 'dr-error' }, error),
+            h(
+              'div',
+              { className: 'dr-searchPanel' },
+              h(
+                'div',
+                { className: 'dr-searchRowNew' },
+                h('div', { className: 'dr-searchField' },
+                  h('span', null, '⌕'),
+                  h('input', {
+                    ref: searchRef,
+                    className: 'dr-searchFieldInput',
+                    value: query,
+                    placeholder: '搜索本文件夹，或输入 @话题',
+                    onChange: event => setQuery(event.target.value),
+                  }),
+                  query !== '' ? h('button', { type: 'button', className: 'dr-searchClear', title: '清空搜索', onClick: () => { setQuery(''); if (searchRef.current !== null) searchRef.current.focus(); } }, '×') : null,
+                ),
+                h('div', { className: 'dr-scopeNew', role: 'group', 'aria-label': '搜索范围' },
+                  h('button', { type: 'button', className: 'dr-scopeNewBtn' + (scope === 'folder' ? ' dr-scopeOn' : ''), onClick: () => setScope('folder') }, '本文件夹'),
+                  h('button', { type: 'button', className: 'dr-scopeNewBtn' + (scope === 'all' ? ' dr-scopeOn' : ''), onClick: () => setScope('all') }, '全部文件夹'),
+                ),
+              ),
+              builtin ? null : h(
+                'div',
+                { className: 'dr-tagLine' },
+                h('span', { className: 'dr-tagLineLabel' }, '话题'),
+                tagList.length === 0 ? h('span', { className: 'dr-tagLineLabel', style: { opacity: .7 } }, '还没有话题') : null,
+                visibleTags.map(item => h('button', { key: item.name, type: 'button', className: 'dr-tag', onClick: () => searchForTag(item.name) }, '@' + item.name, h('span', { className: 'dr-tagLineCount' }, String(item.count)))),
+                tagList.length > 8 ? h('button', { type: 'button', className: 'dr-linkBtn', onClick: () => setTopicsExpanded(value => !value) }, topicsExpanded ? '收起' : '全部 ' + tagList.length + ' 个 ▾') : null,
+                h('span', { className: 'dr-tagLineSpacer' }),
+                h('button', { type: 'button', className: 'dr-linkBtn', onClick: props.onTopicSettings, title: '管理允许 AI 使用的话题' }, '话题库'),
+                h('button', { type: 'button', className: 'dr-aiBtn', onClick: () => props.onAiTopics(folder.name) }, '✦ 整理话题'),
+              ),
+            ),
+            noticeVisible
+              ? h('div', { className: 'dr-notice' },
+                h('span', { className: 'dr-noticeText' }, '这个文件夹的模板可以在右上角的「⋯ → 编辑模板」里改；只影响之后新建的条目。'),
+                h('button', { type: 'button', className: 'dr-iconBtn', title: '知道了', onClick: dismissNotice }, '×'))
+              : null,
+            hits !== null
+              ? h(
+                'div',
+                null,
+                h('div', { className: 'dr-resultInfo' }, searching ? '搜索中…' : '在' + scopeText + '里找到 ', searching ? null : h('strong', null, String(hits.length)), searching ? null : ' 条'),
+                hits.length === 0 && !searching
+                  ? h('div', null,
+                    h(EmptyState, { text: '没有找到匹配的内容。换个关键词，或者搜全部文件夹。' }),
+                    h('div', { className: 'dr-hstack', style: { justifyContent: 'center' } },
+                      scope === 'folder' ? h('button', { type: 'button', className: 'dr-btn', onClick: () => setScope('all') }, '搜全部文件夹') : null,
+                      h('button', { type: 'button', className: 'dr-btn', onClick: () => setQuery('') }, '清空搜索')))
+                  : hits.map(hit =>
+                    h('button', {
+                      key: hit.id,
+                      type: 'button',
+                      className: 'dr-hit',
+                      onClick: async () => {
+                        setQuery('');
+                        try { await props.onOpenById(hit.id); } catch (failure) { setError(failure.message); }
+                      },
+                    },
+                    h('div', { className: 'dr-hitHead' },
+                      h('span', { className: 'dr-hitFolder' }, hit.folder),
+                      h('span', null, hit.date),
+                      hit.title !== '' ? h('span', null, hit.title) : null,
+                    ),
+                    hit.title === '' ? null : h('div', { className: 'dr-hitTitle' }, hit.title),
+                    h('div', { className: 'dr-hitSnippet' }, highlightSnippet(hit.snippet, query)),
+                    Array.isArray(hit.tags) && hit.tags.length > 0 ? h('div', { className: 'dr-hitTags' }, hit.tags.map(tag => h('span', { key: tag, className: 'dr-tag dr-tagStatic' }, '@' + tag))) : null)),
+              )
+              : loading && entries === null
+                ? h('div', { className: 'dr-loading' }, '正在读取…')
+                : entries !== null && entries.length === 0
+                  ? h(EmptyState, {
+                    text: '这里还没有记录，写第一条？',
+                    action: builtin ? null : h('button', { type: 'button', className: 'dr-btn dr-btnPrimary', onClick: () => props.onNew(todayKey()) }, '+ 新建'),
+                  })
+                  : groups.map(group =>
+                    h('div', {
+                      key: group.date,
+                      className: 'dr-group' + (flashDate === group.date ? ' dr-groupFlash' : ''),
+                      ref: node => { groupRefs.current[group.date] = node; },
+                    },
+                    h('div', { className: 'dr-groupHead' },
+                      h('span', { className: 'dr-groupTitle' }, groupTitle(group.date)),
+                      h('span', { className: 'dr-groupHint' }, group.entries.length + ' 篇'),
+                      h('span', { className: 'dr-spacer' }),
+                      h('span', { className: 'dr-groupHint' }, group.date)),
+                    group.entries.map(entry => h(EntryCard, { key: entry.id, entry, onOpen: props.onOpen })))),
+          ),
+        ),
+      );
+    }
+
     /* ---------------------------------------------------------------- */
     /* reading                                                          */
     /* ---------------------------------------------------------------- */
@@ -2010,7 +2650,16 @@ window.__ModuleLoader__.load({
       const entry = props.entry;
       const [lightbox, setLightbox] = useState(null);
       const images = [];
-      const mediaCtx = { folder: entry.folder, images, onImageOpen: index => setLightbox(index) };
+      const mediaCtx = {
+        folder: entry.folder,
+        images,
+        onImageOpen: index => setLightbox(index),
+        onToggleTask: props.onToggleTask,
+        onSearchTag: props.onSearchTag,
+      };
+      const pending = entry.summaryPending === true;
+      const summary = summaryTextOf(entry);
+      const openTasks = (String(entry.body || '').match(/^\s*[-*]\s+\[ \]\s+/gm) || []).length;
       return h(
         React.Fragment,
         null,
@@ -2053,6 +2702,20 @@ window.__ModuleLoader__.load({
                 h('span', null, entry.words + ' 字'),
                 h('span', null, '更新于 ' + (timeOf(entry.updated) || '—')),
               ),
+              (summary === '' && !pending && entry.summarySource !== 'user') ? null : h(
+                'div',
+                { className: 'dr-summaryCard' + (pending ? ' dr-summaryPending' : '') + (entry.summarySource === 'user' ? ' dr-summaryManual' : '') },
+                h('div', { className: 'dr-summaryHead' },
+                  h('span', { className: 'dr-summaryLabel' }, (entry.summarySource === 'user' ? '✎ ' : '✦ ') + summaryLabelOf(entry)),
+                  pending ? null : h('button', { type: 'button', className: 'dr-summaryEditBtn', onClick: () => props.onEditSummary(entry) }, '✎ 修改'),
+                ),
+                h('div', { className: 'dr-summaryText' }, summary || '这篇还没有摘要。'),
+              ),
+              openTasks > 0 ? h('div', { className: 'dr-readerTools' },
+                h('span', null, '□ ', h('strong', null, String(openTasks)), ' 项待办未完成'),
+                h('span', { className: 'dr-spacer' }),
+                h('button', { type: 'button', className: 'dr-btn dr-btnQuiet', onClick: () => props.onCarry(entry) }, '未完成顺延到明天 →'),
+              ) : null,
               h('div', { className: 'dr-readerBody' }, renderMarkdown(entry.body, mediaCtx)),
             ),
           ),
@@ -2090,7 +2753,7 @@ window.__ModuleLoader__.load({
       );
     }
 
-    function Editor(props) {
+    function EditorLegacy(props) {
       const folder = props.folder;
       const draft = props.draft;
       const [date, setDate] = useState(draft.date);
@@ -2532,6 +3195,426 @@ window.__ModuleLoader__.load({
       }
     }
 
+    function Editor(props) {
+      const folder = props.folder;
+      const draft = props.draft;
+      const [date, setDate] = useState(draft.date);
+      const [title, setTitle] = useState(draft.title);
+      const [text, setText] = useState(draft.text);
+      const [busy, setBusy] = useState(false);
+      const [error, setError] = useState('');
+      const [hint, setHint] = useState('');
+      const [dragActive, setDragActive] = useState(false);
+      const [sectionsOpen, setSectionsOpen] = useState(false);
+      const [topicOpen, setTopicOpen] = useState(false);
+      const [topicQuery, setTopicQuery] = useState('');
+      const [knownTags, setKnownTags] = useState([]);
+      const [newSection, setNewSection] = useState('');
+      const [templateSource, setTemplateSource] = useState('');
+      const [dragIndex, setDragIndex] = useState(null);
+      const [dropIndex, setDropIndex] = useState(null);
+      const textareaRef = useRef(null);
+      const fileInputRef = useRef(null);
+      const pendingSelectionRef = useRef(null);
+      const topicSelectionRef = useRef(null);
+      const fileSelectionRef = useRef(null);
+      const textRef = useRef(text);
+      textRef.current = text;
+
+      const parts = splitBody(text);
+      const blocks = parts.blocks;
+
+      useEffect(() => {
+        const node = textareaRef.current;
+        if (node === null) return;
+        if (draft.caret !== null && draft.caret !== undefined) {
+          node.focus();
+          try { node.setSelectionRange(draft.caret, draft.caret); } catch { /* older engines */ }
+        }
+      }, [draft.caret]);
+
+      useEffect(() => {
+        if (hint === '') return undefined;
+        const timer = setTimeout(() => setHint(''), 3600);
+        return () => clearTimeout(timer);
+      }, [hint]);
+
+      useEffect(() => {
+        const node = textareaRef.current;
+        const selection = pendingSelectionRef.current;
+        if (node === null || selection === null) return;
+        pendingSelectionRef.current = null;
+        node.focus();
+        try { node.setSelectionRange(selection.start, selection.end); } catch { /* older engines */ }
+      }, [text]);
+
+      useEffect(() => {
+        let live = true;
+        get('entries').then(payload => {
+          if (!live) return;
+          const tags = [];
+          for (const entry of payload.entries || []) {
+            for (const tag of Array.isArray(entry.tags) ? entry.tags : tagsFromBody(entry.body || '')) if (!tags.includes(tag)) tags.push(tag);
+          }
+          setKnownTags(tags);
+        }).catch(() => {});
+        return () => { live = false; };
+      }, []);
+
+      function commit(nextParts) { setText(joinBody(nextParts)); }
+
+      function applyEdit(result) {
+        if (result === null) return;
+        pendingSelectionRef.current = { start: result.start, end: result.end };
+        textRef.current = result.text;
+        setText(result.text);
+      }
+
+      function selectionNow() {
+        const node = textareaRef.current;
+        const value = textRef.current;
+        return {
+          start: node !== null && typeof node.selectionStart === 'number' ? node.selectionStart : value.length,
+          end: node !== null && typeof node.selectionEnd === 'number' ? node.selectionEnd : value.length,
+        };
+      }
+
+      function wrapBold() {
+        const value = textRef.current;
+        const { start, end } = selectionNow();
+        let next;
+        let nextStart;
+        let nextEnd;
+        if (start !== end) {
+          const selected = value.slice(start, end);
+          if (value.slice(start - 2, start) === '**' && value.slice(end, end + 2) === '**') {
+            next = value.slice(0, start - 2) + selected + value.slice(end + 2);
+            nextStart = start - 2; nextEnd = end - 2;
+          } else {
+            next = value.slice(0, start) + '**' + selected + '**' + value.slice(end);
+            nextStart = start + 2; nextEnd = end + 2;
+          }
+        } else {
+          next = value.slice(0, start) + '**加粗文字**' + value.slice(end);
+          nextStart = start + 2; nextEnd = start + 6;
+        }
+        applyEdit({ text: next, start: nextStart, end: nextEnd });
+      }
+
+      function toggleLinePrefix(prefix, altPrefix) {
+        const value = textRef.current;
+        const { start, end } = selectionNow();
+        const lineStart = value.lastIndexOf('\n', start - 1) + 1;
+        const foundEnd = value.indexOf('\n', end);
+        const lineEnd = foundEnd < 0 ? value.length : foundEnd;
+        const lines = value.slice(lineStart, lineEnd).split('\n');
+        const originalFirst = lines[0];
+        const allHave = lines.every(line => line.startsWith(prefix) || (altPrefix && line.startsWith(altPrefix)));
+        const nextLines = allHave
+          ? lines.map(line => line.startsWith(prefix) ? line.slice(prefix.length) : altPrefix && line.startsWith(altPrefix) ? line.slice(altPrefix.length) : line)
+          : lines.map(line => (line.startsWith(prefix) || (altPrefix && line.startsWith(altPrefix))) ? line : ((line === '' && lines.length === 1) ? prefix : prefix + line));
+        const block = nextLines.join('\n');
+        const next = value.slice(0, lineStart) + block + value.slice(lineEnd);
+        let nextStart;
+        let nextEnd;
+        if (start === end) {
+          const offset = Math.min(start - lineStart, originalFirst.length);
+          nextStart = lineStart + Math.min(offset, nextLines[0].length);
+          nextEnd = nextStart;
+          if (start === lineStart && originalFirst === '' && !allHave) nextStart = nextEnd = lineStart + nextLines[0].length;
+        } else {
+          nextStart = lineStart; nextEnd = lineStart + block.length;
+        }
+        applyEdit({ text: next, start: nextStart, end: nextEnd });
+      }
+
+      function insertMarkdown(block, selection) {
+        const source = textRef.current;
+        const node = textareaRef.current;
+        const start = selection ? selection.start : (node !== null ? node.selectionStart : source.length);
+        const end = selection ? selection.end : (node !== null ? node.selectionEnd : start);
+        const before = source.slice(0, start);
+        const after = source.slice(end);
+        const prefix = before === '' || before.endsWith('\n') ? '' : '\n';
+        const suffix = after === '' || after.startsWith('\n') ? '' : '\n';
+        const insertion = prefix + block + suffix;
+        const next = before + insertion + after;
+        const caret = before.length + insertion.length;
+        applyEdit({ text: next, start: caret, end: caret });
+      }
+
+      function openTopicPicker() {
+        topicSelectionRef.current = selectionNow();
+        setTopicQuery('');
+        setTopicOpen(true);
+        setSectionsOpen(false);
+      }
+
+      function pickTopic(rawTag) {
+        const tag = String(rawTag || '').replace(/^@+/, '').trim();
+        if (!/^[\p{L}\p{N}_-]{1,24}$/u.test(tag)) {
+          setError('话题只能包含文字、数字、下划线或连字符。');
+          return;
+        }
+        const selection = topicSelectionRef.current || selectionNow();
+        const source = textRef.current;
+        const before = source.slice(0, selection.start);
+        const needSpace = before.length > 0 && !/[\s（(【「『《，。；：、！？>"']$/.test(before);
+        const insertion = (needSpace ? ' ' : '') + '@' + tag + ' ';
+        const next = before + insertion + source.slice(selection.end);
+        const caret = before.length + insertion.length;
+        setTopicOpen(false);
+        setTopicQuery('');
+        applyEdit({ text: next, start: caret, end: caret });
+      }
+
+      function renameSection(index, name) {
+        const next = blocks.map((block, position) => position === index ? { name, content: block.content } : block);
+        commit({ preface: parts.preface, blocks: next });
+      }
+
+      function removeSection(index) {
+        if (blocks.length <= 1) { setHint('至少要留一个板块'); return; }
+        const next = blocks.slice();
+        const removed = next.splice(index, 1)[0];
+        let preface = parts.preface;
+        const body = String(removed.content || '').trim();
+        if (body !== '') {
+          if (index > 0) {
+            const previous = next[index - 1];
+            previous.content = previous.content.trim() === '' ? body : previous.content.replace(/\s+$/, '') + '\n\n' + body;
+          } else {
+            preface = (preface.trim() === '' ? '' : preface.replace(/\s+$/, '') + '\n\n') + body;
+          }
+          setHint('已删除板块，正文并入上一段。');
+        }
+        commit({ preface, blocks: next });
+      }
+
+      function moveSection(from, to) {
+        if (from === null || to === null || from === to) return;
+        const next = blocks.slice();
+        const moved = next.splice(from, 1)[0];
+        next.splice(to, 0, moved);
+        commit({ preface: parts.preface, blocks: next });
+      }
+
+      function addSection() {
+        const clean = newSection.trim();
+        if (clean === '') return;
+        commit({ preface: parts.preface, blocks: blocks.concat([{ name: clean, content: '' }]) });
+        setNewSection('');
+      }
+
+      function applyFolderTemplate(folderId) {
+        const source = props.folders.find(candidate => candidate.id === folderId);
+        if (source === undefined) return;
+        const names = source.template.sections.map(section => section.name);
+        if (names.length === 0) { setHint('这个文件夹的模板没有板块。'); setTemplateSource(''); return; }
+        const byName = new Map(blocks.map(block => [block.name, block.content]));
+        const next = names.map(name => ({ name, content: byName.get(name) || '' }));
+        for (const block of blocks) if (!names.includes(block.name)) next.push(block);
+        commit({ preface: parts.preface, blocks: next });
+        setTemplateSource('');
+        setHint('已载入「' + source.name + '」的板块，同名板块的正文保留了下来。');
+      }
+
+      async function saveAsTemplate() {
+        setError('');
+        try {
+          await post('folders/update', {
+            id: folder.id,
+            sections: blocks.map((block, index) => ({ id: 's' + (index + 1), name: block.name })),
+          });
+          setHint('已存为该文件夹的默认模板：只影响之后新建的条目。');
+        } catch (failure) {
+          setError(failure.message);
+        }
+      }
+
+      function dragHasFiles(event) {
+        const dt = event && event.dataTransfer;
+        if (!dt) return false;
+        if (dt.files && dt.files.length > 0) return true;
+        if (dt.types) for (let i = 0; i < dt.types.length; i += 1) if (dt.types[i] === 'Files') return true;
+        return false;
+      }
+
+      async function handleFiles(fileList, pasted, savedSelection) {
+        const files = Array.prototype.slice.call(fileList || []);
+        if (files.length === 0) return;
+        setError('');
+        const snippets = [];
+        const failures = [];
+        for (let i = 0; i < files.length; i += 1) {
+          const file = files[i];
+          const displayName = file.name || '文件';
+          setHint('正在导入 ' + (i + 1) + '/' + files.length + '：' + displayName);
+          try {
+            const suggestion = pasted ? pastedFileName(file) : (file.name || 'file');
+            const saved = await uploadAsset(file, suggestion, date);
+            snippets.push(markdownForAsset(saved));
+          } catch (failure) {
+            failures.push(displayName + '：' + (failure && failure.message ? failure.message : '导入失败'));
+          }
+        }
+        if (snippets.length > 0) {
+          insertMarkdown(snippets.join('\n'), savedSelection);
+          setHint('已把 ' + snippets.length + ' 个文件存进日精进，引用已经插到正文里。');
+        }
+        if (failures.length > 0) setError('有 ' + failures.length + ' 个文件没有导入：' + failures.join('；'));
+      }
+
+      async function save() {
+        if (!hasRealContent(text)) { setError('正文是空的，先写点内容再保存。'); return; }
+        setBusy(true);
+        setError('');
+        try {
+          const sections = blocks.map(block => block.name);
+          const payload = await post('entry/save', {
+            id: draft.entryId === null || draft.entryId === undefined ? undefined : draft.entryId,
+            folder: folder.name,
+            date,
+            title,
+            body: text,
+            sections,
+          });
+          props.onSaved(payload.entry);
+        } catch (failure) {
+          setError(failure.message);
+        } finally {
+          setBusy(false);
+        }
+      }
+
+      const filteredTags = knownTags.filter(tag => topicQuery.trim() === '' || tag.toLowerCase().includes(topicQuery.trim().toLowerCase())).slice(0, 30);
+      const exactTag = filteredTags.some(tag => tag.toLowerCase() === topicQuery.trim().toLowerCase());
+
+      return h(
+        React.Fragment,
+        null,
+        h('div', { className: 'dr-topbar' },
+          h('button', { type: 'button', className: 'dr-iconBtn', title: '取消并返回', onClick: props.onCancel }, '←'),
+          h('div', { className: 'dr-topbarMain' },
+            h('h1', { className: 'dr-title' }, draft.entryId === null ? '新建日精进' : '编辑日精进'),
+            h('span', { className: 'dr-sub' }, folder.name)),
+          h('span', { className: 'dr-spacer' }),
+          h('button', { type: 'button', className: 'dr-btn', onClick: props.onCancel }, '取消'),
+          h('button', { type: 'button', className: 'dr-btn dr-btnPrimary', disabled: busy, onClick: save }, busy ? '保存中…' : '保存')),
+        h('div', { className: 'dr-scroll' },
+          h('div', { className: 'dr-page' },
+            h('div', { className: 'dr-editor dr-editorCompact' },
+              error === '' ? null : h('div', { className: 'dr-error' }, error),
+              hint === '' ? null : h('div', { className: 'dr-notice' }, h('span', { className: 'dr-noticeText' }, hint)),
+              h('div', { className: 'dr-editorCard' },
+                h('div', { className: 'dr-editorMeta' },
+                  h('input', { className: 'dr-dateInput', type: 'date', value: date, 'aria-label': '日期', onChange: event => setDate(event.target.value) }),
+                  h('input', { className: 'dr-titleInput', value: title, placeholder: '标题（可空）', 'aria-label': '标题', onChange: event => setTitle(event.target.value) })),
+                h('div', { className: 'dr-editorToolbar' },
+                  h('button', { type: 'button', className: 'dr-toolBtn', title: '加粗（Ctrl+B）', onClick: wrapBold }, 'B 加粗'),
+                  h('button', { type: 'button', className: 'dr-toolBtn', title: '标题：把当前行变成小标题', onClick: () => toggleLinePrefix('## ') }, 'H 标题'),
+                  h('button', { type: 'button', className: 'dr-toolBtn', title: '引用块：给当前行加上 >', onClick: () => toggleLinePrefix('> ') }, '❝ 引用'),
+                  h('span', { className: 'dr-toolSep' }),
+                  h('button', { type: 'button', className: 'dr-toolBtn' + (topicOpen ? ' dr-on' : ''), title: '插入话题', onClick: openTopicPicker }, '@ 话题'),
+                  h('button', { type: 'button', className: 'dr-toolBtn', title: '待办：把当前行变成可勾选的待办', onClick: () => toggleLinePrefix('- [ ] ', '- [x] ') }, '☑ 待办'),
+                  h('button', {
+                    type: 'button', className: 'dr-toolBtn', title: '插入本地文件',
+                    onClick: () => { fileSelectionRef.current = selectionNow(); if (fileInputRef.current !== null) fileInputRef.current.click(); },
+                  }, '📎 文件'),
+                  h('span', { className: 'dr-editorCount' }, text.length + ' 字符'),
+                  h('button', { type: 'button', className: 'dr-sectionToggle' + (sectionsOpen ? ' dr-on' : ''), onClick: () => { setSectionsOpen(value => !value); setTopicOpen(false); } }, '▤ 板块 ' + blocks.length + ' ▾')),
+                h('textarea', {
+                  ref: textareaRef,
+                  className: 'dr-editorArea' + (dragActive ? ' dr-textareaDrag' : ''),
+                  value: text,
+                  spellCheck: false,
+                  'aria-label': '正文',
+                  onChange: event => { textRef.current = event.target.value; setText(event.target.value); },
+                  onKeyDown: event => {
+                    if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'b') { event.preventDefault(); wrapBold(); }
+                  },
+                  onPaste: event => {
+                    const data = event.clipboardData;
+                    if (!data || !data.items) return;
+                    const files = [];
+                    for (let i = 0; i < data.items.length; i += 1) {
+                      const item = data.items[i];
+                      if (item.kind === 'file') { const file = item.getAsFile(); if (file !== null) files.push(file); }
+                    }
+                    if (files.length === 0) return;
+                    const plain = typeof data.getData === 'function' ? data.getData('text/plain') : '';
+                    if (plain && plain.trim() !== '') return;
+                    event.preventDefault();
+                    const selection = selectionNow();
+                    void handleFiles(files, true, selection);
+                  },
+                  onDragEnter: event => { if (!dragHasFiles(event)) return; event.preventDefault(); setDragActive(true); },
+                  onDragOver: event => { if (!dragHasFiles(event)) return; event.preventDefault(); if (event.dataTransfer) event.dataTransfer.dropEffect = 'copy'; setDragActive(true); },
+                  onDragLeave: () => setDragActive(false),
+                  onDrop: event => {
+                    if (!dragHasFiles(event)) return;
+                    event.preventDefault(); setDragActive(false);
+                    const files = event.dataTransfer && event.dataTransfer.files ? Array.from(event.dataTransfer.files) : [];
+                    if (files.length > 0) { const selection = selectionNow(); void handleFiles(files, false, selection); }
+                  },
+                }),
+                h('input', {
+                  ref: fileInputRef, type: 'file', multiple: true, hidden: true,
+                  onChange: event => {
+                    const files = event.target.files ? Array.from(event.target.files) : [];
+                    event.target.value = '';
+                    void handleFiles(files, false, fileSelectionRef.current);
+                  },
+                }),
+                topicOpen ? h('div', { className: 'dr-toolPopover dr-topicPop' },
+                  h('div', { className: 'dr-popTitle' }, '@ 插入话题'),
+                  h('input', {
+                    className: 'dr-topicSearch', value: topicQuery, autoFocus: true, placeholder: '搜索或新建话题…',
+                    onChange: event => setTopicQuery(event.target.value),
+                    onKeyDown: event => { if (event.key === 'Enter') { event.preventDefault(); if (topicQuery.trim() !== '') pickTopic(topicQuery); } if (event.key === 'Escape') setTopicOpen(false); },
+                  }),
+                  h('div', { className: 'dr-topicSuggest' },
+                    topicQuery.trim() !== '' && !exactTag ? h('button', { type: 'button', className: 'dr-tag', onClick: () => pickTopic(topicQuery) }, '+ @' + topicQuery.trim()) : null,
+                    filteredTags.map(tag => h('button', { key: tag, type: 'button', className: 'dr-tag', onClick: () => pickTopic(tag) }, '@' + tag)),
+                    filteredTags.length === 0 && topicQuery.trim() === '' ? h('div', { className: 'dr-topicEmpty' }, '还没有话题，输入一个再回车。') : null),
+                ) : null,
+                sectionsOpen ? h('div', { className: 'dr-toolPopover dr-sectionPop' },
+                  h('div', { className: 'dr-popTitle' }, '▤ 本篇板块'),
+                  h('div', { className: 'dr-sectionList' },
+                    blocks.map((block, index) => h('div', {
+                      key: 'section-' + index,
+                      className: 'dr-secRow',
+                      draggable: true,
+                      onDragStart: event => { event.dataTransfer.effectAllowed = 'move'; setDragIndex(index); },
+                      onDragOver: event => { event.preventDefault(); setDropIndex(index); },
+                      onDrop: event => { event.preventDefault(); moveSection(dragIndex, index); setDragIndex(null); setDropIndex(null); },
+                      onDragEnd: () => { setDragIndex(null); setDropIndex(null); },
+                    },
+                    h('span', { className: 'dr-dragHandle', title: '拖动排序' }, '⋮⋮'),
+                    h('input', { className: 'dr-secInput', value: block.name, 'aria-label': '板块名称', onChange: event => renameSection(index, event.target.value) }),
+                    h('button', { type: 'button', className: 'dr-secRemove', title: '删除这个板块', onClick: () => removeSection(index) }, '×'))),
+                  ),
+                  h('div', { className: 'dr-addSectionRow' },
+                    h('input', {
+                      className: 'dr-secAddInput', value: newSection, placeholder: '添加板块…',
+                      onChange: event => setNewSection(event.target.value),
+                      onKeyDown: event => { if (event.key === 'Enter') { event.preventDefault(); addSection(); } },
+                    }),
+                    h('button', { type: 'button', className: 'dr-btn', onClick: addSection }, '添加')),
+                  h('div', { className: 'dr-popDivider' }),
+                  h('div', { className: 'dr-popActions' },
+                    h('select', { className: 'dr-templateSelect', value: templateSource, 'aria-label': '载入其他文件夹模板', onChange: event => { const value = event.target.value; setTemplateSource(value); if (value !== '') applyFolderTemplate(value); } },
+                      h('option', { value: '' }, '载入其他文件夹模板…'),
+                      props.folders.filter(candidate => candidate.id !== folder.id && candidate.builtin !== true).map(candidate => h('option', { key: candidate.id, value: candidate.id }, candidate.name))),
+                    h('button', { type: 'button', className: 'dr-btn dr-btnQuiet', onClick: saveAsTemplate }, '存为默认模板')),
+                ) : null,
+              ),
+            ),
+          ),
+        ),
+      );
+    }
+
     /* ---------------------------------------------------------------- */
     /* folder dialogs                                                   */
     /* ---------------------------------------------------------------- */
@@ -2647,6 +3730,425 @@ window.__ModuleLoader__.load({
     /* root                                                             */
     /* ---------------------------------------------------------------- */
 
+    function SummaryDialog(props) {
+      const entry = props.entry;
+      const initial = summaryTextOf(entry) === 'AI 正在整理摘要…' ? '' : (entry.summary || '');
+      const [draft, setDraft] = useState(initial);
+      const [generatedByAI, setGeneratedByAI] = useState(entry.summarySource !== 'user' && entry.summaryPending !== true);
+      const [aiBusy, setAiBusy] = useState(false);
+      const [busy, setBusy] = useState(false);
+      const [error, setError] = useState('');
+      const [note, setNote] = useState('');
+
+      async function rewrite() {
+        if (aiBusy) return;
+        setAiBusy(true);
+        setError('');
+        setNote('');
+        try {
+          const payload = await post('entry/summary/rewrite', { id: entry.id, avoid: draft });
+          const result = payload.result || {};
+          if (typeof result.summary === 'string' && result.summary.trim() !== '') {
+            setDraft(result.summary);
+            setGeneratedByAI(true);
+            if (result.degraded === true) setNote('DSH 模型暂时没响应，先用本地摘要兜底。');
+          }
+        } catch (failure) {
+          setError(failure.message);
+        } finally {
+          setAiBusy(false);
+        }
+      }
+
+      async function save() {
+        const clean = draft.trim();
+        if (clean === '') { setError('摘要不能为空。'); return; }
+        if (clean === initial && generatedByAI === (entry.summarySource !== 'user')) { props.onClose(); return; }
+        setBusy(true);
+        setError('');
+        try {
+          const payload = await post('entry/summary/update', { id: entry.id, summary: clean, source: generatedByAI ? 'ai' : 'user' });
+          props.onSaved(payload.entry);
+          props.onClose();
+        } catch (failure) {
+          setError(failure.message);
+        } finally {
+          setBusy(false);
+        }
+      }
+
+      return h(
+        Modal,
+        { onClose: props.onClose },
+        h('div', { className: 'dr-modalHead' },
+          h('div', null,
+            h('h2', { className: 'dr-modalTitle' }, '修改摘要'),
+            h('div', { className: 'dr-modalSub' }, '文件夹列表和今日回看都会用这段摘要。可以自己改，也可以让 AI 重写。')),
+          h('button', { type: 'button', className: 'dr-iconBtn', onClick: props.onClose, title: '关闭' }, '×')),
+        h('textarea', {
+          className: 'dr-textarea', rows: 4, maxLength: 500, value: draft, disabled: aiBusy, spellCheck: false,
+          placeholder: '写一两句以后能帮你想起这篇内容的话…',
+          onChange: event => { setDraft(event.target.value); setGeneratedByAI(false); },
+        }),
+        error === '' ? null : h('div', { className: 'dr-error', style: { marginTop: '12px', marginBottom: 0 } }, error),
+        note === '' ? null : h('div', { className: 'dr-sub', style: { marginTop: '10px' } }, note),
+        h('div', { className: 'dr-modalActions' },
+          h('button', { type: 'button', className: 'dr-btn dr-btnQuiet', disabled: aiBusy, onClick: rewrite }, aiBusy ? '✦ AI 正在重写…' : '✦ AI 重写'),
+          h('span', { className: 'dr-spacer' }),
+          h('button', { type: 'button', className: 'dr-btn', disabled: busy || aiBusy, onClick: props.onClose }, '取消'),
+          h('button', { type: 'button', className: 'dr-btn dr-btnPrimary', disabled: busy || aiBusy, onClick: save }, busy ? '保存中…' : '保存')),
+      );
+    }
+
+    function ReviewSettingsDialog(props) {
+      const selectable = props.folders.filter(folder => folder.builtin !== true && folder.missing !== true);
+      const allIds = selectable.map(folder => folder.id);
+      const [enabled, setEnabled] = useState(props.preferences.reviewEnabled !== false);
+      const [selected, setSelected] = useState(() => Array.isArray(props.preferences.allowedFolders) ? props.preferences.allowedFolders.filter(id => allIds.includes(id)) : allIds.slice());
+      const [busy, setBusy] = useState(false);
+      async function update(nextEnabled, nextSelected) {
+        setBusy(true);
+        try {
+          const allowedFolders = allIds.every(id => nextSelected.includes(id)) && nextSelected.length === allIds.length ? null : nextSelected;
+          props.onChange({ reviewEnabled: nextEnabled, allowedFolders });
+        } finally {
+          setBusy(false);
+        }
+      }
+      function toggleEnabled() {
+        const next = !enabled;
+        setEnabled(next);
+        void update(next, selected);
+      }
+      function toggleFolder(id) {
+        const next = selected.includes(id) ? selected.filter(item => item !== id) : selected.concat([id]);
+        setSelected(next);
+        void update(enabled, next);
+      }
+      return h(
+        Modal,
+        { onClose: props.onClose },
+        h('div', { className: 'dr-modalHead' },
+          h('div', null,
+            h('h2', { className: 'dr-modalTitle' }, '回顾设置'),
+            h('div', { className: 'dr-modalSub' }, '总览底部每天挑一篇旧记录，帮你重新看见。')),
+          h('button', { type: 'button', className: 'dr-iconBtn', onClick: props.onClose, title: '关闭' }, '×')),
+        h('div', { className: 'dr-settingsRow' },
+          h('div', null,
+            h('div', { className: 'dr-settingsTitle' }, '显示回顾卡片'),
+            h('div', { className: 'dr-settingsSub' }, '关掉后总览不再显示，也不占位置。')),
+          h('button', { type: 'button', className: 'dr-toggle' + (enabled ? ' dr-on' : ''), role: 'switch', 'aria-checked': enabled, 'aria-label': '显示回顾卡片', disabled: busy, onClick: toggleEnabled })),
+        h('div', { className: 'dr-settingsHead' },
+          h('div', { className: 'dr-settingsTitle' }, '允许出现的文件夹 ', h('span', { className: 'dr-settingsSub' }, '已选 ' + selected.length + ' / ' + allIds.length)),
+          h('div', null,
+            h('button', { type: 'button', className: 'dr-linkBtn', disabled: busy, onClick: () => { setSelected(allIds.slice()); void update(enabled, allIds.slice()); } }, '全选'),
+            h('button', { type: 'button', className: 'dr-linkBtn', disabled: busy, onClick: () => { setSelected([]); void update(enabled, []); } }, '清空'))),
+        h('div', { className: 'dr-folderOpts' + (enabled ? '' : ' dr-disabled') },
+          selectable.map(folder => {
+            const on = selected.includes(folder.id);
+            return h('button', { key: folder.id, type: 'button', className: 'dr-folderOpt' + (on ? ' dr-selected' : ''), role: 'checkbox', 'aria-checked': on, onClick: () => toggleFolder(folder.id) },
+              colorDot(folder.color), h('span', { style: { flex: 1, minWidth: 0, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' } }, folder.name),
+              h('span', { className: 'dr-optCheck' }, on ? '✓' : ''));
+          })),
+        h('div', { className: 'dr-modalActions' },
+          h('button', { type: 'button', className: 'dr-btn dr-btnPrimary', onClick: props.onClose }, '完成')),
+      );
+    }
+
+    function AiTopicsDialog(props) {
+      const [stage, setStage] = useState('analyzing');
+      const [items, setItems] = useState([]);
+      const [excluded, setExcluded] = useState(() => new Set());
+      const [removed, setRemoved] = useState(() => new Set());
+      const [result, setResult] = useState(null);
+      const [error, setError] = useState('');
+      const [attempt, setAttempt] = useState(0);
+      const [vocabulary, setVocabulary] = useState([]);
+      const [planDegraded, setPlanDegraded] = useState(false);
+
+      useEffect(() => {
+        let live = true;
+        setStage('analyzing');
+        setError('');
+        post('topics/suggest', { scope: props.scope === 'all' ? 'all' : 'folder', folder: props.folderName }).then(payload => {
+          if (!live) return;
+          const list = (payload.items || []).map(item => ({ ...item, included: true }));
+          setItems(list);
+          setVocabulary(Array.isArray(payload.vocabulary) ? payload.vocabulary : []);
+          setPlanDegraded(payload.planDegraded === true);
+          setExcluded(new Set());
+          setRemoved(new Set());
+          setStage(list.length === 0 ? 'empty' : 'review');
+        }).catch(failure => {
+          if (!live) return;
+          setError(failure.message);
+          setStage('error');
+        });
+        return () => { live = false; };
+      }, [props.scope, props.folderName, attempt]);
+
+      const activeRows = items.map(item => {
+        const tags = (item.tags || []).filter(tag => !removed.has(item.id + '|' + tag));
+        const standalone = Array.isArray(item.standaloneTags) ? item.standaloneTags : [];
+        const sameAsOld = standalone.length > 0 && standalone.length === tags.length && standalone.every(tag => tags.includes(tag));
+        return { ...item, activeTags: tags, standalone, sameAsOld, active: item.included && !excluded.has(item.id) && (tags.length > 0 || (standalone.length > 0 && !sameAsOld)) && (!sameAsOld || tags.length > 0) };
+      });
+      const selectedRows = activeRows.filter(row => row.active);
+      const totalTags = selectedRows.reduce((sum, row) => sum + row.activeTags.length, 0);
+      const totalRemoved = selectedRows.reduce((sum, row) => sum + (row.sameAsOld ? 0 : row.standalone.length), 0);
+
+      async function apply() {
+        if (selectedRows.length === 0) return;
+        setStage('applying');
+        setError('');
+        try {
+          const payload = await post('topics/apply', { items: selectedRows.map(row => ({ id: row.id, tags: row.activeTags })), vocabulary });
+          setResult(payload.result || { entries: 0, tags: 0, removed: 0 });
+          setStage('done');
+          props.onApplied();
+        } catch (failure) {
+          setError(failure.message);
+          setStage('review');
+        }
+      }
+
+      let body = null;
+      if (stage === 'analyzing') {
+        body = h('div', { className: 'dr-aiProgress' }, h('div', null, '✦'), h('div', null, '先通读全部笔记，定下全局话题表，再逐篇归类…'), h('div', { className: 'dr-progressBar' }, h('span', { style: { width: '48%' } })));
+      } else if (stage === 'error') {
+        body = h('div', { className: 'dr-aiProgress' }, h('div', null, error || '分析没有成功。'), h('button', { type: 'button', className: 'dr-btn', onClick: () => setAttempt(value => value + 1) }, '重试'));
+      } else if (stage === 'empty') {
+        body = h('div', { className: 'dr-aiDone' }, h('div', { className: 'dr-doneIcon' }, '✓'), h('div', { className: 'dr-doneTitle' }, '没有需要整理的条目'), h('div', { className: 'dr-doneText' }, '当前范围内没有条目。'));
+      } else if (stage === 'done') {
+        const changed = result ? result.entries : 0;
+        const added = result ? result.tags : 0;
+        const removedCount = result && Number.isFinite(result.removed) ? result.removed : 0;
+        body = h('div', { className: 'dr-aiDone' },
+          h('div', { className: 'dr-doneIcon' }, '✓'),
+          h('div', { className: 'dr-doneTitle' }, '已整理 ' + changed + ' 篇，写入 ' + added + ' 个话题'),
+          h('div', { className: 'dr-doneText' }, '本次通读后把话题库定为 ' + (vocabulary.length || 0) + ' 个受控话题。' + (removedCount > 0 ? '同时清掉了 ' + removedCount + ' 个零散旧标签。' : '') + '现在可以直接按 @话题 搜索。'));
+      } else if (stage === 'applying') {
+        body = h('div', { className: 'dr-aiProgress' }, h('div', null, '✦'), h('div', null, '正在把话题写回旧条目…'));
+      } else {
+        body = h(React.Fragment, null,
+          h('div', { className: 'dr-aiPlan' },
+            h('div', { className: 'dr-aiPlanTitle' }, '本次通读全部 ' + items.length + ' 篇后定下的话题表（' + vocabulary.length + ' 个）' + (planDegraded ? ' · 模型未返回，暂用当前话题库' : '')),
+            h('div', { className: 'dr-aiPlanChips' }, vocabulary.map(topic => h('span', { key: topic.name, className: 'dr-tag dr-tagStatic' }, '@' + topic.name)))),
+          h('div', { className: 'dr-aiSummaryLine' }, '✦ 已选 ', h('strong', null, String(selectedRows.length)), ' 篇 · 保留 ', h('strong', null, String(totalTags)), ' 个受控话题', totalRemoved > 0 ? ' · 清掉 ' + totalRemoved + ' 个零散旧标签' : ''),
+          error === '' ? null : h('div', { className: 'dr-error' }, error),
+          h('div', { className: 'dr-aiList' }, activeRows.map(row => {
+            const tags = row.activeTags;
+            const checked = row.active;
+            return h('div', { key: row.id, className: 'dr-aiItem' + (checked ? '' : ' dr-off') },
+              h('input', {
+                type: 'checkbox', className: 'dr-aiCheck', checked, 'aria-label': '为这篇添加话题',
+                onChange: event => {
+                  const on = event.target.checked;
+                  setExcluded(prev => { const next = new Set(prev); if (on) next.delete(row.id); else next.add(row.id); return next; });
+                },
+              }),
+              h('div', { className: 'dr-aiItemMain' },
+                h('div', { className: 'dr-aiMeta' }, h('span', null, row.folder), h('span', null, '·'), h('span', null, row.date)),
+                h('div', { className: 'dr-aiTitle' }, row.title || '（无标题）'),
+                h('div', { className: 'dr-aiExcerpt' }, row.excerpt || ''),
+                row.standalone.length > 0 ? h('div', { className: 'dr-aiOldTags' }, row.sameAsOld ? '已有话题：' : '原话题：', row.standalone.slice(0, 8).map(tag => ' @' + tag).join(' '), row.standalone.length > 8 ? ' …一共 ' + row.standalone.length + ' 个' : '') : null,
+                h('div', { className: 'dr-aiTags' }, tags.length === 0 ? h('span', { className: 'dr-sub', style: { fontSize: '12px' } }, '已移走全部话题') : tags.map(tag => h('span', { key: tag, className: 'dr-aiChip' }, '@' + tag, h('button', {
+                  type: 'button', className: 'dr-aiChipX', title: '不要这个话题',
+                  onClick: () => setRemoved(prev => { const next = new Set(prev); next.add(row.id + '|' + tag); return next; }),
+                }, '×'))))));
+          })));
+      }
+
+      const footer = stage === 'review'
+        ? h('div', { className: 'dr-modalActions' },
+          h('button', { type: 'button', className: 'dr-btn', onClick: props.onClose }, '取消'),
+          h('button', { type: 'button', className: 'dr-btn dr-btnPrimary', disabled: selectedRows.length === 0, onClick: apply }, '一键整理（' + totalTags + ' 个话题）'))
+        : stage === 'done' || stage === 'empty' || stage === 'error'
+          ? h('div', { className: 'dr-modalActions' }, h('button', { type: 'button', className: 'dr-btn dr-btnPrimary', onClick: props.onClose }, '完成'))
+          : h('div', { className: 'dr-modalActions' }, h('button', { type: 'button', className: 'dr-btn', onClick: props.onClose }, '取消'));
+
+      return h(
+        Modal,
+        { onClose: props.onClose, wide: stage === 'review' },
+        h('div', { className: 'dr-modalHead' },
+          h('div', null,
+            h('h2', { className: 'dr-modalTitle' }, '整理话题'),
+            h('div', { className: 'dr-modalSub' }, '先通读范围内全部笔记，定下一套全局话题表（默认建议 40 个左右，不设硬上限）；再逐篇只从这张表里挑 1～2 个。看完对照再确认写入。')),
+          h('button', { type: 'button', className: 'dr-iconBtn', onClick: props.onClose, title: '关闭' }, '×')),
+        body,
+        footer,
+      );
+    }
+
+    function TopicSettingsDialog(props) {
+      const [topics, setTopics] = useState([]);
+      const [defaults, setDefaults] = useState([]);
+      const [recommendedTopics, setRecommendedTopics] = useState(40);
+      const [loading, setLoading] = useState(true);
+      const [name, setName] = useState('');
+      const [group, setGroup] = useState('主题');
+      const [error, setError] = useState('');
+      const [busy, setBusy] = useState(false);
+
+      useEffect(() => {
+        let live = true;
+        get('topics/vocabulary').then(payload => {
+          if (!live) return;
+          setTopics(Array.isArray(payload.topics) ? payload.topics : []);
+          setDefaults(Array.isArray(payload.defaults) ? payload.defaults : []);
+          if (Number.isFinite(payload.recommendedTopics)) setRecommendedTopics(payload.recommendedTopics);
+          setLoading(false);
+        }).catch(failure => {
+          if (!live) return;
+          setError(failure.message);
+          setLoading(false);
+        });
+        return () => { live = false; };
+      }, []);
+
+      function addTopic() {
+        const clean = name.replace(/^[@#\s]+/, '').replace(/\s+/g, '').slice(0, 16);
+        if (!/^[\p{L}\p{N}_-]{1,16}$/u.test(clean)) { setError('话题只能包含文字、数字、下划线或连字符，最多 16 个字。'); return; }
+        if (topics.some(topic => topic.name === clean)) { setError('这个话题已经在话题库里了。'); return; }
+        setTopics(topics.concat([{ name: clean, group }]));
+        setName('');
+        setError('');
+      }
+
+      async function save() {
+        if (topics.length === 0) { setError('话题库至少保留一个话题。'); return; }
+        setBusy(true);
+        setError('');
+        try {
+          const payload = await post('topics/vocabulary/update', { topics });
+          if (props.onSaved) props.onSaved(payload.topics || topics);
+          props.onClose();
+        } catch (failure) {
+          setError(failure.message);
+        } finally {
+          setBusy(false);
+        }
+      }
+
+      return h(
+        Modal,
+        { onClose: props.onClose },
+        h('div', { className: 'dr-modalHead' },
+          h('div', null,
+            h('h2', { className: 'dr-modalTitle' }, '话题库'),
+            h('div', { className: 'dr-modalSub' }, 'AI 只从这里挑话题，每篇最多 2 个。先定少量常用话题，以后找旧笔记才找得回来。')),
+          h('button', { type: 'button', className: 'dr-iconBtn', onClick: props.onClose, title: '关闭' }, '×')),
+        loading
+          ? h('div', { className: 'dr-loading' }, '正在读取话题库…')
+          : h(React.Fragment, null,
+            ['主题', '类型'].map(kind => h('div', { key: kind, className: 'dr-vocabGroup' },
+              h('div', { className: 'dr-label', style: { marginBottom: '6px' } }, kind),
+              h('div', { className: 'dr-vocabChips' },
+                topics.map((topic, index) => topic.group === kind ? h('span', { key: topic.name, className: 'dr-aiChip' }, '@' + topic.name, h('button', { type: 'button', className: 'dr-aiChipX', title: '从话题库移除', onClick: () => setTopics(topics.filter((_, at) => at !== index)) }, '×')) : null),
+                topics.some(topic => topic.group === kind) ? null : h('span', { className: 'dr-sub', style: { fontSize: '12px' } }, '这一类还没有话题')))),
+            h('div', { className: 'dr-vocabAdd' },
+              h('input', { className: 'dr-input', value: name, placeholder: '新话题，例如「复盘」', onChange: event => setName(event.target.value), onKeyDown: event => { if (event.key === 'Enter') { event.preventDefault(); addTopic(); } } }),
+              h('select', { className: 'dr-select', value: group, 'aria-label': '话题分组', onChange: event => setGroup(event.target.value) }, ['主题', '类型'].map(kind => h('option', { key: kind, value: kind }, kind))),
+              h('button', { type: 'button', className: 'dr-btn', onClick: addTopic }, '添加')),
+            h('div', { className: 'dr-sub', style: { marginTop: '8px', lineHeight: 1.65 } }, '当前 ' + topics.length + ' 个话题。默认建议大约 ' + recommendedTopics + ' 个，可按实际需要增减，没有硬性上限。'),
+            error === '' ? null : h('div', { className: 'dr-error', style: { marginTop: '12px', marginBottom: 0 } }, error)),
+        h('div', { className: 'dr-modalActions' },
+          h('button', { type: 'button', className: 'dr-btn dr-btnQuiet', onClick: () => { setTopics(defaults.map(topic => ({ ...topic }))); setError(''); } }, '恢复默认话题',
+          ),
+          h('span', { className: 'dr-spacer' }),
+          h('button', { type: 'button', className: 'dr-btn', onClick: props.onClose }, '取消'),
+          h('button', { type: 'button', className: 'dr-btn dr-btnPrimary', disabled: busy || loading, onClick: save }, busy ? '保存中…' : '保存')),
+      );
+    }
+
+    function BackfillSummaryDialog(props) {
+      const [status, setStatus] = useState(null);
+      const [error, setError] = useState('');
+      const [cancelling, setCancelling] = useState(false);
+      const onFinishedRef = useRef(props.onFinished);
+      onFinishedRef.current = props.onFinished;
+
+      useEffect(() => {
+        let live = true;
+        let timer = null;
+        let notified = false;
+        async function poll() {
+          try {
+            const payload = await get('summaries/backfill/status');
+            if (!live) return;
+            const next = payload.status;
+            setStatus(next);
+            if (next.running) {
+              timer = setTimeout(poll, 650);
+            } else if (!notified) {
+              notified = true;
+              if (typeof onFinishedRef.current === 'function') onFinishedRef.current(next);
+            }
+          } catch (failure) {
+            if (live) setError(failure.message);
+          }
+        }
+        post('summaries/backfill/start', {}).then(payload => {
+          if (!live) return;
+          setStatus(payload.status);
+          if (payload.status.running) timer = setTimeout(poll, 450);
+          else if (!notified) { notified = true; if (typeof onFinishedRef.current === 'function') onFinishedRef.current(payload.status); }
+        }).catch(failure => { if (live) setError(failure.message); });
+        return () => { live = false; if (timer !== null) clearTimeout(timer); };
+      }, []);
+
+      async function cancelJob() {
+        setCancelling(true);
+        try {
+          const payload = await post('summaries/backfill/cancel', {});
+          setStatus(payload.status);
+        } catch (failure) {
+          setError(failure.message);
+        }
+      }
+
+      const running = status !== null && status.running === true;
+      const total = status ? status.total : 0;
+      const done = status ? status.done : 0;
+      const percent = total > 0 ? Math.round(done / total * 100) : 100;
+      let body = null;
+      if (error !== '') {
+        body = h('div', { className: 'dr-error' }, error);
+      } else if (status === null) {
+        body = h('div', { className: 'dr-aiProgress' }, h('div', null, '✦'), h('div', null, '正在检查哪些旧笔记还没有摘要…'));
+      } else if (running) {
+        body = h('div', { className: 'dr-aiProgress' },
+          h('div', { className: 'dr-doneIcon', style: { marginBottom: 0 } }, '✦'),
+          h('div', null, status.cancelRequested ? '正在收尾当前这一篇…' : '正在给旧笔记补 AI 摘要'),
+          h('div', { className: 'dr-progressBar' }, h('span', { style: { width: Math.max(2, percent) + '%' } })),
+          h('div', { className: 'dr-sub' }, '已处理 ' + done + ' / ' + total + ' 篇' + (status.currentTitle ? ' · ' + status.currentTitle : '')),
+          h('div', { className: 'dr-sub', style: { fontSize: '12px' } }, '只补缺失的摘要；你手动改过的「我的摘要」会跳过。'));
+      } else {
+        body = h('div', { className: 'dr-aiDone' },
+          h('div', { className: 'dr-doneIcon' }, '✓'),
+          h('div', { className: 'dr-doneTitle' }, total === 0 ? '没有需要补摘要的旧条目' : (status.cancelRequested ? '已停止补全' : '旧摘要补全完成')),
+          h('div', { className: 'dr-doneText' }, total === 0 ? '所有旧笔记都已经有 AI 摘要，或者你手动改过摘要。' : '共处理 ' + done + ' / ' + total + ' 篇：AI 摘要 ' + status.ai + ' 篇，本地兜底 ' + status.local + ' 篇' + (status.failed > 0 ? '，失败 ' + status.failed + ' 篇' : '') + '。' + (status.local > 0 ? '本地兜底说明当时 DSH 模型没有返回，可以稍后再点一次重试。' : '')));
+      }
+
+      return h(
+        Modal,
+        { onClose: props.onClose },
+        h('div', { className: 'dr-modalHead' },
+          h('div', null,
+            h('h2', { className: 'dr-modalTitle' }, '补全旧摘要'),
+            h('div', { className: 'dr-modalSub' }, '给还没有 AI 摘要的旧 Markdown 逐篇补上一两句摘要。只写摘要字段，不改正文。')),
+          h('button', { type: 'button', className: 'dr-iconBtn', onClick: props.onClose, title: '关闭' }, '×')),
+        body,
+        h('div', { className: 'dr-modalActions' },
+          running
+            ? h(React.Fragment, null,
+              h('button', { type: 'button', className: 'dr-btn dr-btnQuiet', disabled: cancelling || (status && status.cancelRequested), onClick: cancelJob }, status && status.cancelRequested ? '正在取消…' : '取消任务'),
+              h('span', { className: 'dr-spacer' }),
+              h('button', { type: 'button', className: 'dr-btn', onClick: props.onClose }, '先关掉，后台继续'))
+            : h('button', { type: 'button', className: 'dr-btn dr-btnPrimary', onClick: props.onClose }, '完成')),
+      );
+    }
+
     function Root() {
       const [view, setView] = useState(nav.view);
       const [overview, setOverview] = useState(null);
@@ -2658,6 +4160,10 @@ window.__ModuleLoader__.load({
       const [current, setCurrent] = useState(null);
       const [draft, setDraft] = useState(null);
       const [copied, setCopied] = useState(false);
+      const [preferences, setPreferences] = useState({ reviewEnabled: true, allowedFolders: null });
+      const [reviewEntry, setReviewEntry] = useState(null);
+      const [reviewLoading, setReviewLoading] = useState(false);
+      const [refreshTick, setRefreshTick] = useState(0);
 
       const goto = useCallback(next => {
         nav.view = next;
@@ -2678,6 +4184,68 @@ window.__ModuleLoader__.load({
 
       useEffect(() => { void loadOverview(); }, [loadOverview]);
 
+      const ensureSummaryFor = useCallback(async entry => {
+        if (entry === null || entry === undefined) return null;
+        if (entry.summaryPending === true || entry.summarySource === 'user' || (typeof entry.summary === 'string' && entry.summary.trim() !== '')) return entry;
+        try {
+          const payload = await post('entry/summary/ensure', { id: entry.id });
+          return payload.entry;
+        } catch {
+          return entry;
+        }
+      }, []);
+
+      const loadReview = useCallback(async () => {
+        setReviewLoading(true);
+        try {
+          const prefPayload = await get('preferences');
+          const prefs = prefPayload.preferences || { reviewEnabled: true, allowedFolders: null };
+          setPreferences(prefs);
+          if (prefs.reviewEnabled === false) { setReviewEntry(null); return; }
+          const payload = await get('review');
+          setReviewEntry(await ensureSummaryFor(payload.entry || null));
+        } catch (failure) {
+          setError(failure.message);
+          setReviewEntry(null);
+        } finally {
+          setReviewLoading(false);
+        }
+      }, [ensureSummaryFor]);
+
+      useEffect(() => { void loadReview(); }, [loadReview]);
+
+      useEffect(() => {
+        if (current === null || current.summaryPending !== true) return undefined;
+        let live = true;
+        const timer = setInterval(async () => {
+          try {
+            const payload = await get('entry', { id: current.id });
+            if (!live) return;
+            setCurrent(payload.entry);
+            if (payload.entry.summaryPending !== true) clearInterval(timer);
+          } catch {
+            /* try again on the next tick */
+          }
+        }, 1300);
+        return () => { live = false; clearInterval(timer); };
+      }, [current === null ? null : current.id, current === null ? false : current.summaryPending === true]);
+
+      useEffect(() => {
+        if (reviewEntry === null || reviewEntry.summaryPending !== true) return undefined;
+        let live = true;
+        const timer = setInterval(async () => {
+          try {
+            const payload = await get('entry', { id: reviewEntry.id });
+            if (!live) return;
+            setReviewEntry(payload.entry);
+            if (payload.entry.summaryPending !== true) clearInterval(timer);
+          } catch {
+            /* retry next tick */
+          }
+        }, 1300);
+        return () => { live = false; clearInterval(timer); };
+      }, [reviewEntry === null ? null : reviewEntry.id, reviewEntry === null ? false : reviewEntry.summaryPending === true]);
+
       const folders = overview === null ? [] : overview.folders;
       const activeFolder = (view.kind === 'folder' || view.kind === 'read' || view.kind === 'edit')
         ? folders.find(candidate => candidate.name === view.folderName) || null
@@ -2687,8 +4255,9 @@ window.__ModuleLoader__.load({
         setError('');
         try {
           const payload = await get('entry', { id: entry.id });
-          setCurrent(payload.entry);
-          goto({ kind: 'read', folderName: payload.entry.folder, entryId: payload.entry.id });
+          const ready = await ensureSummaryFor(payload.entry);
+          setCurrent(ready);
+          goto({ kind: 'read', folderName: ready.folder, entryId: ready.id });
         } catch (failure) {
           setError(failure.message);
         }
@@ -2696,8 +4265,9 @@ window.__ModuleLoader__.load({
 
       async function openById(id) {
         const payload = await get('entry', { id });
-        setCurrent(payload.entry);
-        goto({ kind: 'read', folderName: payload.entry.folder, entryId: payload.entry.id });
+        const ready = await ensureSummaryFor(payload.entry);
+        setCurrent(ready);
+        goto({ kind: 'read', folderName: ready.folder, entryId: ready.id });
       }
 
       function newEntry(folderName, date) {
@@ -2733,6 +4303,107 @@ window.__ModuleLoader__.load({
         setError('');
         await loadOverview();
         goto({ kind: 'read', folderName: entry.folder, entryId: entry.id });
+      }
+
+      async function nextReview() {
+        if (reviewLoading) return;
+        setReviewLoading(true);
+        try {
+          const payload = await post('review/next', {});
+          setReviewEntry(await ensureSummaryFor(payload.entry || null));
+        } catch (failure) {
+          setError(failure.message);
+        } finally {
+          setReviewLoading(false);
+        }
+      }
+
+      async function openReviewEntry(entry) {
+        try {
+          await post('review/seen', { id: entry.id });
+          await openById(entry.id);
+        } catch (failure) {
+          setError(failure.message);
+        }
+      }
+
+      async function updatePreferences(patch) {
+        try {
+          const payload = await post('preferences/update', patch);
+          const prefs = payload.preferences;
+          setPreferences(prefs);
+          if (prefs.reviewEnabled === false) setReviewEntry(null);
+          else {
+            const currentPrefs = await get('preferences');
+            setPreferences(currentPrefs.preferences || prefs);
+            const review = await get('review');
+            setReviewEntry(await ensureSummaryFor(review.entry || null));
+          }
+        } catch (failure) {
+          setError(failure.message);
+        }
+      }
+
+      function handleSummarySaved(entry) {
+        setCurrent(previous => previous !== null && previous.id === entry.id ? entry : previous);
+        setReviewEntry(previous => previous !== null && previous.id === entry.id ? entry : previous);
+      }
+
+      async function toggleTask(lineNumber) {
+        if (current === null) return;
+        const snapshot = current;
+        const lines = snapshot.body.replace(/\r\n/g, '\n').split('\n');
+        const line = lines[lineNumber];
+        if (line === undefined) return;
+        if (/^(\s*[-*]\s+)\[ \](\s+.*)$/.test(line)) lines[lineNumber] = line.replace(/^(\s*[-*]\s+)\[ \](\s+.*)$/, '$1[x]$2');
+        else if (/^(\s*[-*]\s+)\[[xX]\](\s+.*)$/.test(line)) lines[lineNumber] = line.replace(/^(\s*[-*]\s+)\[[xX]\](\s+.*)$/, '$1[ ]$2');
+        else return;
+        const body = lines.join('\n');
+        setCurrent({ ...snapshot, body });
+        try {
+          const payload = await post('entry/save', { id: snapshot.id, folder: snapshot.folder, date: snapshot.date, title: snapshot.title, body, sections: snapshot.sections });
+          setCurrent(payload.entry);
+        } catch (failure) {
+          setCurrent(snapshot);
+          setError(failure.message);
+        }
+      }
+
+      async function carryTodos(entry) {
+        if (entry === null) return;
+        const tasks = openTasksOf(entry.body);
+        if (tasks.length === 0) { setError('这篇没有未完成的待办。'); return; }
+        const targetDate = shiftDateKey(entry.date, 1);
+        setError('');
+        try {
+          const list = await get('entries', { folder: entry.folder, from: targetDate, to: targetDate });
+          let target = null;
+          const sameDay = (list.entries || []).find(item => item.date === targetDate);
+          if (sameDay !== undefined) {
+            const payload = await get('entry', { id: sameDay.id });
+            target = payload.entry;
+          }
+          const folder = activeFolder || folders.find(item => item.name === entry.folder);
+          let baseBody = target === null ? skeletonOf(folder === null ? [] : folder.template.sections.map(section => section.name)) : target.body;
+          if (target === null && folder !== null && !folder.template.sections.some(section => section.name === '待办')) baseBody = (baseBody.trim() === '' ? '' : baseBody.replace(/\n*$/, '\n\n')) + '\n## 待办\n\n';
+          const merged = appendTasksToBody(baseBody, tasks);
+          const payload = await post('entry/save', {
+            id: target === null ? undefined : target.id,
+            folder: entry.folder,
+            date: targetDate,
+            title: target === null ? '' : target.title,
+            body: merged.added > 0 ? merged.body : baseBody,
+            sections: target === null ? undefined : target.sections,
+          });
+          const saved = payload.entry;
+          setCurrent(saved);
+          setDialog(null);
+          await loadOverview();
+          goto({ kind: 'read', folderName: saved.folder, entryId: saved.id });
+        } catch (failure) {
+          setError(failure.message);
+          setDialog(null);
+        }
       }
 
       async function copyCurrent() {
@@ -2790,6 +4461,15 @@ window.__ModuleLoader__.load({
           onEdit: editCurrent,
           onCopy: copyCurrent,
           onDelete: () => setDialog({ kind: 'entry-delete' }),
+          onEditSummary: target => setDialog({ kind: 'summary', entry: target }),
+          onToggleTask: toggleTask,
+          onCarry: target => {
+            const tasks = openTasksOf(target.body);
+            if (tasks.length === 0) return;
+            const targetDate = shiftDateKey(target.date, 1);
+            setDialog({ kind: 'carry', entry: target, tasks, targetDate });
+          },
+          onSearchTag: tag => goto({ kind: 'folder', folderName: current.folder, searchQuery: '@' + tag, searchScope: 'all' }),
         });
       } else if (view.kind === 'edit' && draft !== null && activeFolder !== null) {
         body = h(Editor, {
@@ -2805,13 +4485,18 @@ window.__ModuleLoader__.load({
         });
       } else if (view.kind === 'folder' && activeFolder !== null) {
         body = h(FolderView, {
+          key: activeFolder.name + ':' + refreshTick + ':' + (view.searchQuery || '') + ':' + (view.searchScope || 'folder'),
           folder: activeFolder,
+          initialQuery: view.searchQuery || '',
+          initialScope: view.searchScope || 'folder',
           onBack: () => { void loadOverview(); goto({ kind: 'overview' }); },
           onOpen: openEntry,
           onOpenById: openById,
           onNew: date => newEntry(activeFolder.name, date),
           onExport: exportFolder,
           onFolderAction: kind => setDialog({ kind, folder: activeFolder }),
+          onAiTopics: folderName => setDialog({ kind: 'aiTopics', scope: 'folder', folderName }),
+          onTopicSettings: () => setDialog({ kind: 'topicSettings' }),
         });
       } else {
         body = h(Overview, {
@@ -2829,6 +4514,14 @@ window.__ModuleLoader__.load({
           onTemplate: folder => setDialog({ kind: 'template', folder }),
           onExport: exportFolder,
           onDelete: folder => setDialog({ kind: 'delete', folder }),
+          onSettings: () => setDialog({ kind: 'reviewSettings' }),
+          onAiTopics: () => setDialog({ kind: 'aiTopics', scope: 'all', folderName: null }),
+          onBackfillSummaries: () => setDialog({ kind: 'backfillSummary' }),
+          reviewEntry,
+          reviewLoading,
+          onNextReview: nextReview,
+          onEditSummary: entry => setDialog({ kind: 'summary', entry }),
+          onOpenReview: openReviewEntry,
         });
       }
 
@@ -2849,7 +4542,54 @@ window.__ModuleLoader__.load({
           : null,
         dialog === null
           ? null
-          : dialog.kind === 'entry-delete'
+          : dialog.kind === 'summary'
+            ? h(SummaryDialog, {
+              entry: dialog.entry,
+              onClose: () => setDialog(null),
+              onSaved: handleSummarySaved,
+            })
+            : dialog.kind === 'reviewSettings'
+              ? h(ReviewSettingsDialog, {
+                preferences,
+                folders,
+                onChange: updatePreferences,
+                onClose: () => setDialog(null),
+              })
+              : dialog.kind === 'aiTopics'
+                ? h(AiTopicsDialog, {
+                  scope: dialog.scope,
+                  folderName: dialog.folderName,
+                  onClose: () => setDialog(null),
+                  onApplied: async () => {
+                    await loadOverview();
+                    setRefreshTick(value => value + 1);
+                  },
+                })
+                : dialog.kind === 'topicSettings'
+                  ? h(TopicSettingsDialog, {
+                    onClose: () => setDialog(null),
+                    onSaved: () => setRefreshTick(value => value + 1),
+                  })
+                  : dialog.kind === 'backfillSummary'
+                    ? h(BackfillSummaryDialog, {
+                      onClose: () => { setDialog(null); setRefreshTick(value => value + 1); },
+                      onFinished: async () => {
+                        await loadOverview();
+                        void loadReview();
+                        if (view.kind === 'read' && current !== null) {
+                          try { const payload = await get('entry', { id: current.id }); setCurrent(payload.entry); } catch { /* ignore */ }
+                        }
+                        setRefreshTick(value => value + 1);
+                      },
+                    })
+                    : dialog.kind === 'carry'
+                  ? h(ConfirmDialog, {
+                    title: '顺延到明天',
+                    message: '把下面 ' + dialog.tasks.length + ' 项未完成待办复制到 ' + dialog.targetDate + ' 的「待办」板块，今天这篇保持不变：\n' + dialog.tasks.map(task => '· ' + task).join('\n'),
+                    actions: [{ label: '顺延 ' + dialog.tasks.length + ' 项', primary: true, onClick: () => { void carryTodos(dialog.entry); } }],
+                    onClose: () => setDialog(null),
+                  })
+                  : dialog.kind === 'entry-delete'
             ? h(ConfirmDialog, {
               title: '删除这条记录',
               message: '文件会移入 .daily-review/trash（保留 7 天），不会立刻消失。确定删除？',

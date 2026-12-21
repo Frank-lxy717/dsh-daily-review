@@ -13,7 +13,7 @@ if (!source.includes(marker)) {
   console.error('FAIL: client.js export marker not found')
   process.exit(1)
 }
-const patched = source.replace(marker, "return { name: 'daily-review-client', inject: ['slots'], apply, __test: { renderMarkdown, renderInline, destKind, extOf, attachmentInfo, fileNameOf, AudioPlayer, formatTime, ImageLightbox, markdownForAsset, pastedFileName } };")
+const patched = source.replace(marker, "return { name: 'daily-review-client', inject: ['slots'], apply, __test: { renderMarkdown, renderInline, destKind, extOf, attachmentInfo, fileNameOf, AudioPlayer, formatTime, ImageLightbox, markdownForAsset, pastedFileName, tagsFromBody, summaryLabelOf, summaryTextOf, buildEntryMarkdown, appendTasksToBody, ReviewDock, EntryCard } };")
 
 const fetchCalls = []
 const alerts = []
@@ -78,7 +78,7 @@ if (captured === null) {
   process.exit(1)
 }
 const mod = captured.factory(name => (name === 'react' ? fakeReact : null))
-const { renderMarkdown, destKind, attachmentInfo, fileNameOf, AudioPlayer, formatTime, ImageLightbox, markdownForAsset, pastedFileName } = mod.__test
+const { renderMarkdown, renderInline, destKind, attachmentInfo, fileNameOf, AudioPlayer, formatTime, ImageLightbox, markdownForAsset, pastedFileName, tagsFromBody, summaryLabelOf, summaryTextOf, buildEntryMarkdown, appendTasksToBody, ReviewDock, EntryCard } = mod.__test
 const folder = '素材'
 const ctx = { folder }
 
@@ -413,6 +413,37 @@ check('markdownForAsset: image/audio use ![]() with angle-bracket relative path;
 const insertedTree = renderMarkdown(assetImg + '\n' + assetAudio + '\n' + assetDoc, { folder })
 check('inserted markdown renders as image, custom audio card and attachment card', nodesOf(insertedTree, 'img').length === 1 && walk(insertedTree).some(n => typeof n.type === 'function' && n.type.name === 'AudioPlayer') && nodesOf(insertedTree, 'a').some(a => a.props.className === 'dr-fileCard' && byClass(a, 'dr-fileName')[0]?.children.includes('计算机网络平时作业.docx')))
 check('pasted screenshots get a timestamped name with extension from MIME type', /^粘贴-\d{8}-\d{6}\.png$/.test(pastedFileName({ type: 'image/png', name: 'image.png' })) && /^粘贴-\d{8}-\d{6}\.jpg$/.test(pastedFileName({ type: 'image/jpeg', name: 'whatever' })) && /^粘贴-\d{8}-\d{6}\.dat$/.test(pastedFileName({ type: '', name: 'clip.dat' })), pastedFileName({ type: 'image/png', name: 'image.png' }))
+
+// ---- 1.6: tasks, tags, summaries, preview order ----
+let toggledLine = -1
+let searchedTag = ''
+const taskTree = renderMarkdown('## 待办\n\n- [ ] 没做完\n- [x] 做完了\n', { folder, onToggleTask: line => { toggledLine = line }, onSearchTag: tag => { searchedTag = tag } })
+const taskRows = nodesOf(taskTree, 'div').filter(node => String(node.props.className || '').includes('dr-taskRow'))
+const taskInputs = nodesOf(taskTree, 'input').filter(node => node.props.type === 'checkbox')
+check('checklist rows render as real checkboxes with done styling', taskRows.length === 2 && taskInputs.length === 2 && taskInputs[0].props.checked === false && taskInputs[1].props.checked === true && String(taskRows[1].props.className).includes('dr-taskDone'))
+taskInputs[0].props.onChange()
+check('clicking a checklist row reports its original markdown line', toggledLine === 2, 'line=' + toggledLine)
+const tagInline = renderInline('记一句 @工作 和 @灵感 还有 `@示例`', 't', { onSearchTag: tag => { searchedTag = tag } })
+const tagButtons = tagInline.filter(node => node && typeof node === 'object' && String(node.props?.className || '').includes('dr-tag'))
+tagButtons[0]?.props.onClick()
+check('@topics render as clickable tags and code spans stay code', tagButtons.length === 2 && searchedTag === '工作' && tagInline.some(node => node && typeof node === 'object' && node.type === 'code'))
+check('tagsFromBody ignores inline/fenced code', JSON.stringify(tagsFromBody('正文 @工作 和 `@示例`\n```\n@代码\n```')) === JSON.stringify(['工作']))
+check('summary labels distinguish AI / local fallback / manual', summaryLabelOf({ summarySource: 'ai' }) === 'AI 摘要' && summaryLabelOf({ summarySource: 'local' }) === '自动摘要' && summaryLabelOf({ summarySource: 'user' }) === '我的摘要' && summaryTextOf({ summaryPending: true }) === 'AI 正在整理摘要…')
+const exported = buildEntryMarkdown({ date: '2026-12-22', title: '标题', folder: '工作', sections: ['今天怎么样'], created: 'c', updated: 'u', body: '正文\n', summary: '一句话摘要。', summarySource: 'user', summaryUpdated: '2026-12-22T10:00:00+08:00' })
+check('exported markdown keeps the manual summary', exported.includes('summary: "一句话摘要。"') && exported.includes('summary_source: user') && exported.includes('summary_updated:'))
+const mergedTasks = appendTasksToBody('## 今天怎么样\n\n还行。\n\n## 待办\n\n- [ ] 已经有的\n', ['已经有的', '新任务'])
+check('carry-over appends only missing tasks under 待办', mergedTasks.added === 1 && mergedTasks.body.includes('- [ ] 新任务') && (mergedTasks.body.match(/已经有的/g) || []).length === 1)
+const noTodo = appendTasksToBody('## 今天怎么样\n\n还行。\n', ['新任务'])
+check('carry-over creates a 待办 section when the template has none', noTodo.added === 1 && noTodo.body.includes('## 待办\n\n- [ ] 新任务'))
+const sampleEntry = { id: '学习/2026-12-22.md', folder: '学习', date: '2026-12-22', title: '新笔记', summary: '这是 AI 摘要。', summarySource: 'ai', excerpt: '这是正文节选。', words: 12, sections: ['今天怎么样'], body: '这是正文节选。\n@学习', created: '2026-12-22T10:00:00+08:00', updated: '2026-12-22T10:00:00+08:00' }
+const entryCard = EntryCard({ entry: sampleEntry, onOpen() {} })
+const cardClasses = entryCard.children.map(child => child && child.props ? child.props.className : '')
+check('folder preview shows AI summary before body excerpt', cardClasses.indexOf('dr-entrySummary') >= 0 && cardClasses.indexOf('dr-entrySummary') < cardClasses.indexOf('dr-entryBody') && byClass(entryCard, 'dr-entrySummaryText')[0]?.children.includes('这是 AI 摘要。'), JSON.stringify(cardClasses))
+const manualPreviewCard = EntryCard({ entry: { ...sampleEntry, summary: '手改摘要', summarySource: 'user' }, onOpen() {} })
+check('manual summary gets its own label in preview', String(byClass(manualPreviewCard, 'dr-entrySummary')[0].props.className).includes('dr-entrySummaryManual') && byClass(manualPreviewCard, 'dr-entrySummaryLabel')[0].children.join('').includes('我的摘要'))
+const dock = ReviewDock({ entry: { ...sampleEntry, summary: '回看摘要。' }, folders: [{ name: '学习', color: '#8FA86B' }], loading: false, onNext() {}, onEditSummary() {}, onOpen() {} })
+const dockButtons = nodesOf(dock, 'button').map(node => node.children.join(''))
+check('review dock is a fixed footer with 换一篇 / 修改摘要 / 打开原文', String(dock.props.className).includes('dr-reviewDock') && dockButtons.length === 3 && dockButtons[0].includes('换一篇') && dockButtons[1].includes('修改摘要') && dockButtons[2].includes('打开原文'), JSON.stringify(dockButtons))
 
 console.log(failures === 0 ? '\n阅读态渲染测试全部通过' : `\n失败 ${failures} 项`)
 if (failures > 0) process.exitCode = 1
