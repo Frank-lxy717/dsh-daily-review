@@ -50,6 +50,26 @@ updated: 2026-10-26T00:05:00+08:00
 - 日历：有记录的日期标小圆点，选中后滚动并短暂高亮；「今天」没有记录时直接打开新建。
 - 导出：阅读态「导出」下载单篇 .md；文件夹卡片菜单「导出全部」把整夹拼成一个 .md。
 
+## 本地图片、音频与文件引用
+
+条目里可以直接引用放在日精进目录之外的图片、音频和文件：写本机绝对路径，或者相对这篇条目所在文件夹的相对路径都可以。
+
+```markdown
+![海报说明](C:/Users/example/Pictures/poster.png)
+![朗读录音](C:/Users/example/Audio/reading-01.m4a)
+[听录音](C:/Users/example/Audio/reading-01.m4a)
+[打开示例文档](C:/Users/example/Documents/script.docx)
+
+![相对路径的图](图片/poster.png)
+```
+
+- `![说明](图片路径)`：图片在阅读态直接显示；路径指向音频时显示成一条可播放的音频播放器，指向视频时显示成视频播放器。
+- `[文字](本地路径)`：点击后交给系统默认程序打开（音频、文档、文件夹里的任何文件都行）。找不到文件时页面会弹出提示。
+- 直接显示的扩展名：图片 `png/jpg/jpeg/jfif/gif/webp/bmp/svg/avif/ico`；音频 `mp3/m4a/aac/wav/ogg/oga/opus/flac/weba`；视频 `mp4/m4v/webm/mov`。
+- 路径里有空格、括号时，用尖括号把路径包住：`![图](<C:/Users/example/我的 图/a (1).png>)`。Windows 路径建议写正斜杠 `/`，反斜杠也能认。
+- 相对路径按这一篇所在的文件夹解析（例如「素材」文件夹里的条目写 `poster.png`，就是 `日精进/素材/poster.png`）。
+- 这些媒体通过本机回环路由 `GET /api/dsh-daily-review/media?path=…` 读取，打开文件走 `POST /api/dsh-daily-review/open`；两者都只接受本机回环请求。媒体路由只读白名单里的扩展名，支持 Range（音频可以拖动进度）。
+
 ## Agent 工具
 
 | 工具 | 作用 |
@@ -77,7 +97,15 @@ dsh plugin install <本仓库路径或链接>
 ```powershell
 # 宿主层：数据、路由、工具、schema
 node test-host.mjs
+
+# 宿主层：本地媒体路由（图片 / 音频 / Range / 错误分支）
+node test-media.mjs
+
+# 浏览器层：阅读态渲染（不依赖浏览器，直接检查渲染出的节点树和点击行为）
+node test-client-media.mjs
 ```
+
+改完 `index.js`（宿主层）或 `client.js`（浏览器层）后要重启 DSH 才生效；重启后页面没变化就再刷新一次。
 
 浏览器层的面板测试依赖一个 jsdom 环境，可自行搭一个最小 harness 挂载 `client.js` 导出的面板组件。
 

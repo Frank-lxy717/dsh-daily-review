@@ -18,10 +18,11 @@
  * it over the target. Nothing outside the archive root is ever touched.
  */
 
-import { promises as fs } from 'node:fs'
+import { promises as fs, createReadStream } from 'node:fs'
+import { spawn } from 'node:child_process'
 import os from 'node:os'
 import path from 'node:path'
-import { pathToFileURL } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 
 /** Hidden metadata directory inside the archive root. */
 const META_DIR = '.daily-review'
@@ -1042,6 +1043,186 @@ function parseQuery(url) {
   return out
 }
 
+/* ------------------------------------------------------------------ */
+/* local media (images / audio embedded in entries) and file opening   */
+/* ------------------------------------------------------------------ */
+
+/** File types the reader may serve from local disk into the page. */
+const MEDIA_TYPES = {
+  '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.jfif': 'image/jpeg',
+  '.gif': 'image/gif', '.webp': 'image/webp', '.bmp': 'image/bmp', '.svg': 'image/svg+xml',
+  '.avif': 'image/avif', '.ico': 'image/x-icon',
+  '.mp3': 'audio/mpeg', '.m4a': 'audio/mp4', '.aac': 'audio/aac', '.wav': 'audio/wav',
+  '.ogg': 'audio/ogg', '.oga': 'audio/ogg', '.opus': 'audio/opus', '.flac': 'audio/flac',
+  '.weba': 'audio/webm',
+  '.mp4': 'video/mp4', '.m4v': 'video/mp4', '.webm': 'video/webm', '.mov': 'video/quicktime',
+}
+
+/** Largest local media file the reader will stream into the page. */
+const MAX_MEDIA_BYTES = 1024 * 1024 * 1024
+
+/** Resolve a markdown destination (absolute, file://, or relative to the entry's folder). */
+function resolveLocalCandidate(value, rootDir, folder) {
+  if (path.isAbsolute(value)) return path.normalize(value)
+  let base = rootDir
+  if (typeof folder === 'string') {
+    const clean = folder.trim()
+    if (clean !== '' && clean !== '.' && clean !== '..' && !/[\\/]/.test(clean)) base = path.join(rootDir, clean)
+  }
+  return path.resolve(base, value)
+}
+
+/** Find an existing regular file named by a markdown destination. */
+async function resolveExistingFile(raw, rootDir, folder) {
+  let value = String(raw ?? '').trim()
+  if (value.startsWith('<') && value.endsWith('>')) value = value.slice(1, -1).trim()
+  if (value === '') return { ok: false, status: 400, code: 'invalid-path', error: '文件路径为空。' }
+  if (/^file:/i.test(value)) {
+    try {
+      value = fileURLToPath(value)
+    } catch {
+      return { ok: false, status: 400, code: 'invalid-path', error: '这不是一个可用的文件地址。' }
+    }
+  }
+  const variants = [value]
+  if (/%[0-9a-fA-F]{2}/.test(value)) {
+    try {
+      const decoded = decodeURIComponent(value)
+      if (decoded !== value) variants.push(decoded)
+    } catch {
+      /* keep the raw value */
+    }
+  }
+  for (const variant of variants) {
+    const target = resolveLocalCandidate(variant, rootDir, folder)
+    let info
+    try {
+      info = await fs.stat(target)
+    } catch {
+      continue
+    }
+    if (!info.isFile()) continue
+    return { ok: true, target, stat: info }
+  }
+  return { ok: false, status: 404, code: 'media-not-found', error: '找不到这个文件：' + value }
+}
+
+/** Parse a single `bytes=` range header. */
+function parseRangeHeader(header, size) {
+  if (typeof header !== 'string' || size <= 0) return null
+  const match = /^bytes=(\d*)-(\d*)$/.exec(header.trim())
+  if (match === null || (match[1] === '' && match[2] === '')) return null
+  let start
+  let end
+  if (match[1] === '') {
+    const suffix = Number(match[2])
+    if (!Number.isFinite(suffix) || suffix <= 0) return null
+    start = Math.max(0, size - suffix)
+    end = size - 1
+  } else {
+    start = Number(match[1])
+    end = match[2] === '' ? size - 1 : Math.min(Number(match[2]), size - 1)
+  }
+  if (!Number.isFinite(start) || !Number.isFinite(end) || start > end || start >= size) return { invalid: true }
+  return { start, end }
+}
+
+/** Stream a local image / audio / video file to the page (loopback only, caller checked). */
+async function serveMedia(req, res, rootDir, query) {
+  const found = await resolveExistingFile(query.path, rootDir, query.folder)
+  if (!found.ok) {
+    sendJson(res, found.status, { error: found.error, code: found.code })
+    return
+  }
+  const type = MEDIA_TYPES[path.extname(found.target).toLowerCase()]
+  if (type === undefined) {
+    sendJson(res, 415, { error: '这种文件不能在日精进里直接显示：' + path.basename(found.target), code: 'unsupported-media' })
+    return
+  }
+  const size = found.stat.size
+  if (size > MAX_MEDIA_BYTES) {
+    sendJson(res, 413, { error: '文件太大了，没法在页面里显示。', code: 'media-too-large' })
+    return
+  }
+  const headers = {
+    'content-type': type,
+    'cache-control': 'no-cache',
+    'accept-ranges': 'bytes',
+  }
+  const range = parseRangeHeader(req.headers?.range, size)
+  if (range !== null && range.invalid) {
+    res.writeHead(416, { ...headers, 'content-range': `bytes */${size}` })
+    res.end()
+    return
+  }
+  try {
+    if (range !== null) {
+      res.writeHead(206, {
+        ...headers,
+        'content-range': `bytes ${range.start}-${range.end}/${size}`,
+        'content-length': range.end - range.start + 1,
+      })
+    } else {
+      res.writeHead(200, { ...headers, 'content-length': size })
+    }
+  } catch {
+    sendJson(res, 500, { error: '读取文件失败。', code: 'media-read-failed' })
+    return
+  }
+  const stream = createReadStream(found.target, range === null ? undefined : { start: range.start, end: range.end })
+  stream.on('error', () => {
+    try {
+      res.destroy()
+    } catch {
+      /* already closed */
+    }
+  })
+  stream.pipe(res)
+}
+
+/** Open a local file with the system default program (Electron shell first, then the OS launcher). */
+async function openWithSystem(target) {
+  let electronMessage = ''
+  try {
+    const electron = await import('electron')
+    const shell = electron?.shell ?? electron?.default?.shell
+    if (shell !== undefined && typeof shell.openPath === 'function') {
+      const message = await shell.openPath(target)
+      if (message === '' || message === undefined || message === null) return
+      electronMessage = String(message)
+    }
+  } catch {
+    /* not running inside Electron; use the platform launcher */
+  }
+  let child
+  try {
+    if (process.platform === 'win32') {
+      child = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-Command', 'Start-Process -FilePath $env:DSH_DR_OPEN_TARGET'], {
+        detached: true,
+        stdio: 'ignore',
+        windowsHide: true,
+        env: { ...process.env, DSH_DR_OPEN_TARGET: target },
+      })
+    } else if (process.platform === 'darwin') {
+      child = spawn('open', [target], { detached: true, stdio: 'ignore' })
+    } else {
+      child = spawn('xdg-open', [target], { detached: true, stdio: 'ignore' })
+    }
+  } catch (error) {
+    throw new ArchiveError('没能打开这个文件：' + (error instanceof Error ? error.message : String(error)), 'open-failed')
+  }
+  await new Promise((resolve, reject) => {
+    child.once('error', reject)
+    child.once('spawn', () => {
+      child.unref()
+      resolve()
+    })
+  }).catch(error => {
+    const detail = electronMessage !== '' ? electronMessage : (error instanceof Error ? error.message : String(error))
+    throw new ArchiveError('没能打开这个文件：' + detail, 'open-failed')
+  })
+}
+
 function createApiHandler(archive) {
   return async function dailyReviewApi(req, res) {
     try {
@@ -1114,6 +1295,9 @@ function createApiHandler(archive) {
           case 'config':
             sendJson(res, 200, { rootDir: archive.root })
             return
+          case 'media':
+            await serveMedia(req, res, archive.root, query)
+            return
           default:
             sendJson(res, 404, { error: 'unknown route', code: 'not-found' })
             return
@@ -1141,6 +1325,16 @@ function createApiHandler(archive) {
           case 'entry/delete':
             sendJson(res, 200, { deleted: await archive.deleteEntry(body.id) })
             return
+          case 'open': {
+            const found = await resolveExistingFile(body.path, archive.root, body.folder)
+            if (!found.ok) {
+              sendJson(res, found.status, { error: found.error, code: found.code })
+              return
+            }
+            await openWithSystem(found.target)
+            sendJson(res, 200, { opened: true, path: found.target })
+            return
+          }
           default:
             sendJson(res, 404, { error: 'unknown route', code: 'not-found' })
             return

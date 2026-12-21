@@ -78,6 +78,75 @@ window.__ModuleLoader__.load({
     };
 
     /* ---------------------------------------------------------------- */
+    /* local media in entries (images / audio / video, local links)     */
+    /* ---------------------------------------------------------------- */
+
+    const IMAGE_EXT = /\.(png|jpe?g|jfif|gif|webp|bmp|svg|avif|ico)$/i;
+    const AUDIO_EXT = /\.(mp3|m4a|aac|wav|ogg|oga|opus|flac|weba)$/i;
+    const VIDEO_EXT = /\.(mp4|m4v|webm|mov)$/i;
+
+    /** Strip markdown's optional angle brackets around a destination. */
+    function cleanDest(raw) {
+      let dest = String(raw || '').trim();
+      if (dest.startsWith('<') && dest.endsWith('>')) dest = dest.slice(1, -1).trim();
+      return dest;
+    }
+
+    /** `local` paths go through the host (absolute, file://, or relative to the entry's folder); everything else is a normal URL. */
+    function destKind(dest) {
+      if (/^file:/i.test(dest)) return 'local';
+      if (/^[a-zA-Z]:[\\/]/.test(dest)) return 'local';
+      if (dest.startsWith('\\\\') || dest.startsWith('/')) return 'local';
+      if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(dest)) return 'external';
+      return 'local';
+    }
+
+    function extOf(dest) {
+      const match = /\.([a-zA-Z0-9]+)(?:[?#].*)?$/.exec(dest);
+      return match === null ? '' : '.' + match[1].toLowerCase();
+    }
+
+    /** Loopback media URL served by the host half. */
+    function mediaUrl(dest, ctx) {
+      const params = new URLSearchParams();
+      params.set('path', dest);
+      if (ctx && ctx.folder) params.set('folder', ctx.folder);
+      return API + 'media?' + params.toString();
+    }
+
+    /** Ask the host to open a local file with the system default program. */
+    async function openLocal(dest, ctx) {
+      try {
+        await post('open', { path: dest, folder: ctx && ctx.folder ? ctx.folder : undefined });
+      } catch (error) {
+        const message = error && typeof error.message === 'string' ? error.message : '未知错误';
+        if (typeof window.alert === 'function') window.alert('打不开这个文件：' + message);
+      }
+    }
+
+    function localLink(key, label, dest, ctx) {
+      return h('a', {
+        key,
+        href: '#',
+        title: '用本机程序打开：' + dest,
+        className: 'dr-link dr-localLink',
+        onClick: (event) => {
+          if (event && typeof event.preventDefault === 'function') event.preventDefault();
+          openLocal(dest, ctx);
+        },
+      }, label);
+    }
+
+    /** Split `![alt](dest)` / `[label](dest)` into parts. */
+    function parseBracketToken(token) {
+      const image = token.startsWith('!');
+      const body = image ? token.slice(1) : token;
+      const close = body.indexOf('](');
+      if (close < 0 || !body.endsWith(')')) return null;
+      return { image, label: body.slice(1, close), dest: cleanDest(body.slice(close + 2, -1)) };
+    }
+
+    /* ---------------------------------------------------------------- */
     /* formatting helpers                                               */
     /* ---------------------------------------------------------------- */
 
@@ -216,9 +285,9 @@ window.__ModuleLoader__.load({
     /* markdown renderer (small, dependency free)                        */
     /* ---------------------------------------------------------------- */
 
-    function renderInline(text, keyPrefix) {
+    function renderInline(text, keyPrefix, ctx) {
       const nodes = [];
-      const pattern = /(\*\*[^*]+\*\*|__[^_]+__|`[^`]+`|\*[^*\n]+\*|_[^_\n]+_|\[[^\]]+\]\([^)]+\)|https?:\/\/[^\s)]+)/g;
+      const pattern = /(!\[[^\]]*\]\(<[^>]+>\)|!\[[^\]]*\]\([^)]+\)|\*\*[^*]+\*\*|__[^_]+__|`[^`]+`|\*[^*\n]+\*|_[^_\n]+_|\[[^\]]+\]\(<[^>]+>\)|\[[^\]]+\]\([^)]+\)|https?:\/\/[^\s)]+)/g;
       let cursor = 0;
       let index = 0;
       let match;
@@ -226,7 +295,25 @@ window.__ModuleLoader__.load({
         if (match.index > cursor) nodes.push(text.slice(cursor, match.index));
         const token = match[0];
         const key = keyPrefix + '-' + index++;
-        if (token.startsWith('**') && token.endsWith('**') && token.length > 4) {
+        if (token.startsWith('![')) {
+          const image = parseBracketToken(token);
+          if (image === null) {
+            nodes.push(token);
+          } else if (destKind(image.dest) === 'external') {
+            nodes.push(h('img', { key, src: image.dest, alt: image.label, className: 'dr-img', loading: 'lazy' }));
+          } else {
+            const ext = extOf(image.dest);
+            if (AUDIO_EXT.test(ext)) {
+              nodes.push(h('audio', { key, controls: true, preload: 'metadata', className: 'dr-audio', src: mediaUrl(image.dest, ctx) }));
+            } else if (VIDEO_EXT.test(ext)) {
+              nodes.push(h('video', { key, controls: true, preload: 'metadata', className: 'dr-video', src: mediaUrl(image.dest, ctx) }));
+            } else if (IMAGE_EXT.test(ext)) {
+              nodes.push(h('img', { key, src: mediaUrl(image.dest, ctx), alt: image.label, className: 'dr-img', loading: 'lazy' }));
+            } else {
+              nodes.push(localLink(key, image.label === '' ? image.dest : image.label, image.dest, ctx));
+            }
+          }
+        } else if (token.startsWith('**') && token.endsWith('**') && token.length > 4) {
           nodes.push(h('strong', { key }, token.slice(2, -2)));
         } else if (token.startsWith('__') && token.endsWith('__') && token.length > 4) {
           nodes.push(h('strong', { key }, token.slice(2, -2)));
@@ -237,10 +324,14 @@ window.__ModuleLoader__.load({
         } else if (token.startsWith('_') && token.endsWith('_') && token.length > 2) {
           nodes.push(h('em', { key }, token.slice(1, -1)));
         } else if (token.startsWith('[')) {
-          const link = /^\[([^\]]+)\]\(([^)]+)\)$/.exec(token);
-          if (link !== null) {
-            nodes.push(h('a', { key, href: link[2], target: '_blank', rel: 'noreferrer noopener', className: 'dr-link' }, link[1]));
-          } else nodes.push(token);
+          const link = parseBracketToken(token);
+          if (link === null) {
+            nodes.push(token);
+          } else if (destKind(link.dest) === 'local') {
+            nodes.push(localLink(key, link.label, link.dest, ctx));
+          } else {
+            nodes.push(h('a', { key, href: link.dest, target: '_blank', rel: 'noreferrer noopener', className: 'dr-link' }, link.label));
+          }
         } else if (token.startsWith('http')) {
           nodes.push(h('a', { key, href: token, target: '_blank', rel: 'noreferrer noopener', className: 'dr-link' }, token));
         } else nodes.push(token);
@@ -250,18 +341,19 @@ window.__ModuleLoader__.load({
       return nodes;
     }
 
-    function renderMarkdown(source) {
+    function renderMarkdown(source, ctx) {
       const lines = String(source || '').replace(/\r\n/g, '\n').split('\n');
       const out = [];
       let index = 0;
       let listBuffer = [];
       let listOrdered = false;
+      let listSeq = 0;
 
       const flushList = () => {
         if (listBuffer.length === 0) return;
         const items = listBuffer.map((item, position) =>
-          h('li', { key: 'li-' + index + '-' + position }, renderInline(item, 'li-' + index + '-' + position)));
-        out.push(h(listOrdered ? 'ol' : 'ul', { key: 'list-' + index++, className: 'dr-list' }, items));
+          h('li', { key: 'li-' + index + '-' + position }, renderInline(item, 'li-' + index + '-' + position, ctx)));
+        out.push(h(listOrdered ? 'ol' : 'ul', { key: 'list-' + (listSeq++), className: 'dr-list' }, items));
         listBuffer = [];
       };
 
@@ -300,7 +392,7 @@ window.__ModuleLoader__.load({
           flushList();
           const level = Math.min(6, heading[1].length);
           const size = level <= 2 ? 'dr-h2' : level === 3 ? 'dr-h3' : 'dr-h4';
-          out.push(h('div', { key: 'head-' + index, className: 'dr-heading ' + size }, renderInline(heading[2], 'head-' + index)));
+          out.push(h('div', { key: 'head-' + index, className: 'dr-heading ' + size }, renderInline(heading[2], 'head-' + index, ctx)));
           index += 1;
           continue;
         }
@@ -312,7 +404,7 @@ window.__ModuleLoader__.load({
             quoteLines.push(lines[index].trim().replace(/^>[ ]?/, ''));
             index += 1;
           }
-          out.push(h('blockquote', { key: 'quote-' + index, className: 'dr-quote' }, renderInline(quoteLines.join(' '), 'quote-' + index)));
+          out.push(h('blockquote', { key: 'quote-' + index, className: 'dr-quote' }, renderInline(quoteLines.join(' '), 'quote-' + index, ctx)));
           continue;
         }
 
@@ -335,7 +427,7 @@ window.__ModuleLoader__.load({
         }
 
         flushList();
-        out.push(h('p', { key: 'p-' + index, className: 'dr-para' }, renderInline(line, 'p-' + index)));
+        out.push(h('p', { key: 'p-' + index, className: 'dr-para' }, renderInline(line, 'p-' + index, ctx)));
         index += 1;
       }
       flushList();
@@ -517,6 +609,10 @@ window.__ModuleLoader__.load({
 }
 .dr-link { color: var(--dsw-alias-brand-primary); text-decoration: none; }
 .dr-link:hover { text-decoration: underline; }
+.dr-localLink { cursor: pointer; }
+.dr-img { display: block; max-width: 100%; height: auto; margin: 6px 0 14px; border-radius: 12px; border: 1px solid var(--dsw-alias-border-l1); background: var(--dsw-alias-bg-layer-1); }
+.dr-audio { display: block; width: 100%; max-width: 520px; margin: 6px 0 14px; }
+.dr-video { display: block; max-width: 100%; max-height: 70vh; margin: 6px 0 14px; border-radius: 12px; background: #000; }
 
 .dr-editor { display: flex; flex-direction: column; gap: 20px; max-width: 900px; }
 .dr-field { display: flex; flex-direction: column; gap: 7px; }
@@ -1504,7 +1600,7 @@ window.__ModuleLoader__.load({
                 h('span', null, entry.words + ' 字'),
                 h('span', null, '更新于 ' + (timeOf(entry.updated) || '—')),
               ),
-              h('div', { className: 'dr-readerBody' }, renderMarkdown(entry.body)),
+              h('div', { className: 'dr-readerBody' }, renderMarkdown(entry.body, { folder: entry.folder })),
             ),
           ),
         ),
