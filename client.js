@@ -106,6 +106,56 @@ window.__ModuleLoader__.load({
       return match === null ? '' : '.' + match[1].toLowerCase();
     }
 
+    /** Document kinds shown as attachment cards: badge text, colour tone and the type label under the file name. */
+    const ATTACHMENT_KINDS = [
+      { tone: 'word', badge: 'W', label: 'Word 文档', exts: ['doc', 'docx', 'docm', 'dot', 'dotx', 'dotm', 'wps', 'rtf', 'odt'] },
+      { tone: 'excel', badge: 'X', label: 'Excel 表格', exts: ['xls', 'xlsx', 'xlsm', 'xlsb', 'xlt', 'xltx', 'et', 'ett', 'ods', 'csv', 'tsv'] },
+      { tone: 'ppt', badge: 'P', label: 'PPT 演示文稿', exts: ['ppt', 'pptx', 'pptm', 'pps', 'ppsx', 'dps', 'dpt', 'odp'] },
+      { tone: 'pdf', badge: 'PDF', label: 'PDF 文档', exts: ['pdf'] },
+      { tone: 'text', badge: 'T', label: '文本文件', exts: ['txt', 'md', 'markdown', 'log', 'json', 'xml', 'yaml', 'yml', 'ini', 'toml', 'html', 'htm'] },
+      { tone: 'archive', badge: 'ZIP', label: '压缩包', exts: ['zip', 'rar', '7z', 'tar', 'gz', 'bz2', 'xz'] },
+    ];
+
+    /** Display name of a local file: its last path segment, URL-decoded when possible. */
+    function fileNameOf(dest, fallback) {
+      let value = String(dest || '').split(/[?#]/)[0];
+      if (/^file:/i.test(value)) {
+        try {
+          value = decodeURIComponent(new URL(value).pathname);
+        } catch {
+          /* keep the raw value */
+        }
+      }
+      const parts = value.split(/[\\/]+/).filter(part => part !== '');
+      let name = parts.length > 0 ? parts[parts.length - 1] : '';
+      if (name !== '') {
+        try {
+          const decoded = decodeURIComponent(name);
+          if (decoded !== name) name = decoded;
+        } catch {
+          /* not percent-encoded */
+        }
+      }
+      if (name === '' || name === '.' || name === '..') return fallback || String(dest || '').trim();
+      return name;
+    }
+
+    /** Pick the badge, colour tone and type label for a local attachment. */
+    function attachmentInfo(dest, label) {
+      const ext = extOf(dest).replace(/^\./, '');
+      const kind = ATTACHMENT_KINDS.find(item => item.exts.includes(ext));
+      const name = fileNameOf(dest, label);
+      if (kind !== undefined) return { name, tone: kind.tone, badge: kind.badge, label: kind.label, small: kind.badge.length > 1 };
+      const badge = ext === '' ? 'FILE' : ext.slice(0, 4).toUpperCase();
+      return { name, tone: 'file', badge, label: ext === '' ? '文件' : ext.toUpperCase() + ' 文件', small: badge.length > 1 };
+    }
+
+    /** Local files that are not playable media are documents → show them as attachment cards. */
+    function isAttachmentDest(dest) {
+      const ext = extOf(dest);
+      return ext !== '' && !IMAGE_EXT.test(ext) && !AUDIO_EXT.test(ext) && !VIDEO_EXT.test(ext);
+    }
+
     /** Loopback media URL served by the host half. */
     function mediaUrl(dest, ctx) {
       const params = new URLSearchParams();
@@ -135,6 +185,166 @@ window.__ModuleLoader__.load({
           openLocal(dest, ctx);
         },
       }, label);
+    }
+
+    /** A whole-card clickable local attachment: type badge, file name, type label and an "open" hint. */
+    function attachmentCard(key, dest, label, ctx) {
+      const info = attachmentInfo(dest, label);
+      return h('a', {
+        key,
+        href: '#',
+        title: '用本机程序打开：' + dest,
+        className: 'dr-fileCard',
+        onClick: (event) => {
+          if (event && typeof event.preventDefault === 'function') event.preventDefault();
+          openLocal(dest, ctx);
+        },
+      },
+        h('span', { className: 'dr-fileIcon dr-fileIcon-' + info.tone + (info.small ? ' dr-fileIconSmall' : ''), 'aria-hidden': 'true' }, info.badge),
+        h('span', { className: 'dr-fileMain' },
+          h('span', { className: 'dr-fileName' }, info.name),
+          h('span', { className: 'dr-fileMeta' }, info.label),
+        ),
+        h('span', { className: 'dr-fileAction' }, '打开 ↗'),
+      );
+    }
+
+    /** m:ss (or h:mm:ss past an hour); non-finite / negative values read as 0:00. */
+    function formatTime(seconds) {
+      const total = Number.isFinite(seconds) && seconds > 0 ? Math.floor(seconds) : 0;
+      const hours = Math.floor(total / 3600);
+      const minutes = Math.floor((total % 3600) / 60);
+      const secs = total % 60;
+      if (hours > 0) return hours + ':' + String(minutes).padStart(2, '0') + ':' + String(secs).padStart(2, '0');
+      return minutes + ':' + String(secs).padStart(2, '0');
+    }
+
+    /** Rounded audio card: round play button, file name, seekable progress bar and times. */
+    function AudioPlayer(props) {
+      const src = props.src;
+      const title = props.title || '';
+      const audioRef = useRef(null);
+      const [playing, setPlaying] = useState(false);
+      const [duration, setDuration] = useState(0);
+      const [current, setCurrent] = useState(0);
+      const [error, setError] = useState('');
+
+      useEffect(() => {
+        const el = audioRef.current;
+        if (el === null) return undefined;
+        setPlaying(false);
+        setCurrent(0);
+        setDuration(0);
+        setError('');
+        const syncDuration = () => {
+          setDuration(Number.isFinite(el.duration) && el.duration > 0 ? el.duration : 0);
+        };
+        const syncTime = () => {
+          if (Number.isFinite(el.currentTime)) setCurrent(el.currentTime);
+        };
+        const onPlay = () => {
+          setPlaying(true);
+          setError('');
+        };
+        const onPause = () => setPlaying(false);
+        const onEnded = () => {
+          setPlaying(false);
+          setCurrent(0);
+        };
+        const onError = () => {
+          setPlaying(false);
+          setError('这个音频播放不了，可能格式不支持或文件已移动。');
+        };
+        el.addEventListener('loadedmetadata', syncDuration);
+        el.addEventListener('durationchange', syncDuration);
+        el.addEventListener('timeupdate', syncTime);
+        el.addEventListener('play', onPlay);
+        el.addEventListener('pause', onPause);
+        el.addEventListener('ended', onEnded);
+        el.addEventListener('error', onError);
+        if (el.readyState >= 1) syncDuration();
+        return () => {
+          el.removeEventListener('loadedmetadata', syncDuration);
+          el.removeEventListener('durationchange', syncDuration);
+          el.removeEventListener('timeupdate', syncTime);
+          el.removeEventListener('play', onPlay);
+          el.removeEventListener('pause', onPause);
+          el.removeEventListener('ended', onEnded);
+          el.removeEventListener('error', onError);
+          el.pause();
+        };
+      }, [src]);
+
+      const togglePlay = async () => {
+        const el = audioRef.current;
+        if (el === null) return;
+        if (el.paused) {
+          if (el.ended) {
+            try {
+              el.currentTime = 0;
+            } catch {
+              /* ignore */
+            }
+            setCurrent(0);
+          }
+          try {
+            await el.play();
+          } catch {
+            setError('这个音频播放不了，可能格式不支持或文件已移动。');
+          }
+        } else {
+          el.pause();
+        }
+      };
+
+      const seek = (event) => {
+        const el = audioRef.current;
+        const next = Number(event && event.target ? event.target.value : 0);
+        if (!Number.isFinite(next)) return;
+        if (el !== null) {
+          try {
+            el.currentTime = next;
+          } catch {
+            /* ignore */
+          }
+        }
+        setCurrent(next);
+      };
+
+      const safeDuration = duration > 0 ? duration : 0;
+      const ratio = safeDuration > 0 ? Math.max(0, Math.min(1, current / safeDuration)) : 0;
+      const progress = (ratio * 100).toFixed(2) + '%';
+      return h('div', { className: 'dr-audioCard' + (playing ? ' dr-audioPlaying' : '') + (error !== '' ? ' dr-audioFailed' : '') },
+        h('audio', { ref: audioRef, src: src, preload: 'metadata', className: 'dr-audioSource' }),
+        h('button', {
+          type: 'button',
+          className: 'dr-audioBtn',
+          title: playing ? '暂停' : '播放',
+          'aria-label': playing ? '暂停' : '播放',
+          onClick: togglePlay,
+        }, playing
+          ? h('svg', { width: 16, height: 16, viewBox: '0 0 16 16', fill: 'currentColor', 'aria-hidden': 'true' }, h('path', { d: 'M4 2.5h3v11H4zM9 2.5h3v11H9z' }))
+          : h('svg', { width: 16, height: 16, viewBox: '0 0 16 16', fill: 'currentColor', 'aria-hidden': 'true' }, h('path', { d: 'M4.5 2.4v11.2L13 8 4.5 2.4z' }))),
+        h('div', { className: 'dr-audioBody' },
+          h('div', { className: 'dr-audioHead' },
+            h('span', { className: 'dr-audioName', title: title }, title),
+            h('span', { className: 'dr-audioTime' }, formatTime(current) + ' / ' + formatTime(safeDuration)),
+          ),
+          h('input', {
+            type: 'range',
+            className: 'dr-audioRange',
+            min: 0,
+            max: safeDuration > 0 ? safeDuration : 1,
+            step: 0.01,
+            value: safeDuration > 0 ? Math.min(current, safeDuration) : 0,
+            disabled: safeDuration <= 0,
+            'aria-label': '播放进度',
+            style: { '--dr-audio-progress': progress },
+            onChange: seek,
+          }),
+          error !== '' ? h('span', { className: 'dr-audioError' }, error) : null,
+        ),
+      );
     }
 
     /** Split `![alt](dest)` / `[label](dest)` into parts. */
@@ -304,13 +514,13 @@ window.__ModuleLoader__.load({
           } else {
             const ext = extOf(image.dest);
             if (AUDIO_EXT.test(ext)) {
-              nodes.push(h('audio', { key, controls: true, preload: 'metadata', className: 'dr-audio', src: mediaUrl(image.dest, ctx) }));
+              nodes.push(h(AudioPlayer, { key, src: mediaUrl(image.dest, ctx), title: fileNameOf(image.dest, image.label) }));
             } else if (VIDEO_EXT.test(ext)) {
               nodes.push(h('video', { key, controls: true, preload: 'metadata', className: 'dr-video', src: mediaUrl(image.dest, ctx) }));
             } else if (IMAGE_EXT.test(ext)) {
               nodes.push(h('img', { key, src: mediaUrl(image.dest, ctx), alt: image.label, className: 'dr-img', loading: 'lazy' }));
             } else {
-              nodes.push(localLink(key, image.label === '' ? image.dest : image.label, image.dest, ctx));
+              nodes.push(attachmentCard(key, image.dest, image.label, ctx));
             }
           }
         } else if (token.startsWith('**') && token.endsWith('**') && token.length > 4) {
@@ -328,7 +538,7 @@ window.__ModuleLoader__.load({
           if (link === null) {
             nodes.push(token);
           } else if (destKind(link.dest) === 'local') {
-            nodes.push(localLink(key, link.label, link.dest, ctx));
+            nodes.push(isAttachmentDest(link.dest) ? attachmentCard(key, link.dest, link.label, ctx) : localLink(key, link.label, link.dest, ctx));
           } else {
             nodes.push(h('a', { key, href: link.dest, target: '_blank', rel: 'noreferrer noopener', className: 'dr-link' }, link.label));
           }
@@ -611,8 +821,72 @@ window.__ModuleLoader__.load({
 .dr-link:hover { text-decoration: underline; }
 .dr-localLink { cursor: pointer; }
 .dr-img { display: block; max-width: 100%; height: auto; margin: 6px 0 14px; border-radius: 12px; border: 1px solid var(--dsw-alias-border-l1); background: var(--dsw-alias-bg-layer-1); }
-.dr-audio { display: block; width: 100%; max-width: 520px; margin: 6px 0 14px; }
+.dr-audioSource { display: none; }
+.dr-audioCard {
+  display: flex; align-items: center; gap: 12px;
+  box-sizing: border-box; width: 100%; max-width: 520px;
+  margin: 6px 0 14px; padding: 12px 16px 12px 14px;
+  border: 1px solid var(--dsw-alias-border-l1); border-radius: 14px;
+  background: var(--dsw-alias-bg-layer-1);
+  transition: border-color 150ms ease, background 150ms ease;
+}
+.dr-audioCard:hover { border-color: var(--dsw-alias-border-l2); background: var(--dsw-alias-bg-layer-2); }
+.dr-audioBtn {
+  appearance: none; flex: none; width: 38px; height: 38px; padding: 0;
+  display: inline-flex; align-items: center; justify-content: center;
+  border: 0; border-radius: 999px; cursor: pointer;
+  background: var(--dsw-alias-brand-primary); color: #fff;
+  transition: transform 120ms ease, filter 150ms ease;
+}
+.dr-audioBtn:hover { filter: brightness(1.06); }
+.dr-audioBtn:active { transform: scale(.96); }
+.dr-audioBtn:focus-visible { outline: 2px solid var(--dsw-alias-brand-primary); outline-offset: 2px; }
+.dr-audioBtn svg { display: block; }
+.dr-audioBody { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; gap: 6px; }
+.dr-audioHead { display: flex; align-items: baseline; gap: 10px; min-width: 0; }
+.dr-audioName { flex: 1 1 auto; min-width: 0; font-size: 13.5px; font-weight: 600; line-height: 1.4; color: var(--dsw-alias-label-primary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.dr-audioTime { flex: none; font-size: 12px; line-height: 1.4; color: var(--dsw-alias-label-secondary); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.dr-audioRange { -webkit-appearance: none; appearance: none; display: block; width: 100%; height: 14px; margin: 0; padding: 0; border: 0; background: transparent; outline: none; cursor: pointer; }
+.dr-audioRange::-webkit-slider-runnable-track { height: 4px; border-radius: 999px; background: linear-gradient(to right, var(--dsw-alias-brand-primary) 0%, var(--dsw-alias-brand-primary) var(--dr-audio-progress, 0%), var(--dsw-alias-border-l2) var(--dr-audio-progress, 0%), var(--dsw-alias-border-l2) 100%); }
+.dr-audioRange::-webkit-slider-thumb { -webkit-appearance: none; appearance: none; width: 12px; height: 12px; margin-top: -4px; border-radius: 50%; border: 0; background: var(--dsw-alias-brand-primary); box-shadow: 0 0 0 2px var(--dsw-alias-bg-layer-1); cursor: pointer; }
+.dr-audioRange:hover::-webkit-slider-thumb { transform: scale(1.12); }
+.dr-audioRange::-moz-range-track { height: 4px; border-radius: 999px; background: var(--dsw-alias-border-l2); }
+.dr-audioRange::-moz-range-progress { height: 4px; border-radius: 999px; background: var(--dsw-alias-brand-primary); }
+.dr-audioRange::-moz-range-thumb { width: 12px; height: 12px; border-radius: 50%; border: 0; background: var(--dsw-alias-brand-primary); cursor: pointer; }
+.dr-audioRange:disabled { cursor: default; opacity: .55; }
+.dr-audioRange:focus-visible::-webkit-slider-thumb { outline: 2px solid var(--dsw-alias-brand-primary); outline-offset: 2px; }
+.dr-audioError { font-size: 12px; line-height: 1.4; color: var(--dsw-alias-state-error-primary, #c53030); }
 .dr-video { display: block; max-width: 100%; max-height: 70vh; margin: 6px 0 14px; border-radius: 12px; background: #000; }
+.dr-fileCard {
+  display: inline-flex; align-items: center; gap: 12px;
+  box-sizing: border-box; width: 100%; max-width: 420px;
+  margin: 4px 0 10px; padding: 10px 14px 10px 12px;
+  border: 1px solid var(--dsw-alias-border-l1); border-radius: 12px;
+  background: var(--dsw-alias-bg-layer-1); color: var(--dsw-alias-label-primary);
+  text-decoration: none; vertical-align: middle; cursor: pointer;
+  transition: border-color 150ms ease, background 150ms ease;
+}
+.dr-fileCard:hover { border-color: var(--dsw-alias-border-l2); background: var(--dsw-alias-bg-layer-2); text-decoration: none; }
+.dr-fileCard:focus-visible { outline: 2px solid var(--dsw-alias-brand-primary); outline-offset: 2px; }
+.dr-fileIcon {
+  flex: none; width: 36px; height: 36px; border-radius: 9px;
+  display: inline-flex; align-items: center; justify-content: center;
+  color: #fff; font-family: ui-sans-serif, system-ui, "Segoe UI", sans-serif;
+  font-size: 15px; font-weight: 700; letter-spacing: .02em; line-height: 1;
+}
+.dr-fileIconSmall { font-size: 10px; letter-spacing: .01em; }
+.dr-fileIcon-word { background: #2b5ea7; }
+.dr-fileIcon-excel { background: #217346; }
+.dr-fileIcon-ppt { background: #c2411f; }
+.dr-fileIcon-pdf { background: #b8322a; }
+.dr-fileIcon-text { background: #5b6b7a; }
+.dr-fileIcon-archive { background: #8a6d3b; }
+.dr-fileIcon-file { background: #6b7280; }
+.dr-fileMain { display: flex; flex-direction: column; gap: 2px; min-width: 0; flex: 1 1 auto; }
+.dr-fileName { font-size: 14px; font-weight: 600; line-height: 1.4; color: var(--dsw-alias-label-primary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.dr-fileMeta { font-size: 12px; line-height: 1.35; color: var(--dsw-alias-label-secondary); }
+.dr-fileAction { flex: none; margin-left: 4px; font-size: 12.5px; font-weight: 500; color: var(--dsw-alias-brand-primary); white-space: nowrap; }
+.dr-fileCard:hover .dr-fileAction { text-decoration: underline; }
 
 .dr-editor { display: flex; flex-direction: column; gap: 20px; max-width: 900px; }
 .dr-field { display: flex; flex-direction: column; gap: 7px; }
