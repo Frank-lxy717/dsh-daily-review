@@ -459,7 +459,7 @@ window.__ModuleLoader__.load({
     }
 
     /* ---------------------------------------------------------------- */
-    /* editor helpers: asset references and markdown formatting         */
+    /* editor helpers: asset references                                 */
     /* ---------------------------------------------------------------- */
 
     /** Name used for a pasted screenshot / clipboard image; the host adds -2, -3 on collisions. */
@@ -483,48 +483,6 @@ window.__ModuleLoader__.load({
       const ext = extOf(name);
       const isMedia = IMAGE_EXT.test(ext) || AUDIO_EXT.test(ext) || VIDEO_EXT.test(ext);
       return (isMedia ? '![' : '[') + label + '](<' + String(saved && saved.path ? saved.path : '') + '>)';
-    }
-
-    /** Wrap the selected text (or insert an empty pair and put the caret between them). */
-    function wrapSelection(source, start, end, before, after) {
-      const length = source.length;
-      const from = Math.max(0, Math.min(length, start));
-      const to = Math.max(from, Math.min(length, end));
-      const selected = source.slice(from, to);
-      const text = source.slice(0, from) + before + selected + after + source.slice(to);
-      if (selected === '') return { text, start: from + before.length, end: from + before.length };
-      return { text, start: from + before.length, end: from + before.length + selected.length };
-    }
-
-    /** Prefix the lines touched by the selection (or the caret's line). Existing markers are not duplicated. Empty lines inside a multi-line selection are left alone. */
-    function prefixLinesSelection(source, start, end, prefix) {
-      const length = source.length;
-      const from = Math.max(0, Math.min(length, start));
-      const to = Math.max(from, Math.min(length, end));
-      const lineStart = source.lastIndexOf('\n', from - 1) + 1;
-      let effectiveEnd = to;
-      if (to > from && source[to - 1] === '\n') effectiveEnd = to - 1;
-      const nextNewline = source.indexOf('\n', effectiveEnd);
-      const lineEnd = nextNewline < 0 ? length : nextNewline;
-      const block = source.slice(lineStart, lineEnd);
-      const lines = block.split('\n');
-      const singleEmpty = lines.length === 1 && lines[0].trim() === '';
-      let changed = false;
-      const nextLines = lines.map((line) => {
-        if (!singleEmpty && line.trim() === '') return line;
-        const already = prefix === '## ' ? /^\s*#{1,6}\s/.test(line) : line.startsWith(prefix);
-        if (already) return line;
-        changed = true;
-        return prefix + line;
-      });
-      if (!changed) return { text: source, start: from, end: to };
-      const nextBlock = nextLines.join('\n');
-      const text = source.slice(0, lineStart) + nextBlock + source.slice(lineEnd);
-      if (from === to) {
-        const caret = Math.max(lineStart, Math.min(lineStart + nextBlock.length, from + nextBlock.length - block.length));
-        return { text, start: caret, end: caret };
-      }
-      return { text, start: lineStart, end: lineStart + nextBlock.length };
     }
 
     /** Split `![alt](dest)` / `[label](dest)` into parts. */
@@ -757,18 +715,8 @@ window.__ModuleLoader__.load({
 
       const flushList = () => {
         if (listBuffer.length === 0) return;
-        const items = listBuffer.map((item, position) => {
-          const liKey = 'li-' + index + '-' + position;
-          const task = /^\[([ xX])\]\s+(.*)$/.exec(item);
-          if (task !== null) {
-            const done = task[1].toLowerCase() === 'x';
-            return h('li', { key: liKey, className: 'dr-task' + (done ? ' dr-taskDone' : '') },
-              h('span', { className: 'dr-taskBox' + (done ? ' dr-taskBoxDone' : ''), 'aria-hidden': 'true' }, done ? '✓' : ''),
-              h('span', { className: 'dr-taskText' + (done ? ' dr-taskTextDone' : '') }, renderInline(task[2], liKey + '-text', ctx)),
-            );
-          }
-          return h('li', { key: liKey }, renderInline(item, liKey, ctx));
-        });
+        const items = listBuffer.map((item, position) =>
+          h('li', { key: 'li-' + index + '-' + position }, renderInline(item, 'li-' + index + '-' + position, ctx)));
         out.push(h(listOrdered ? 'ol' : 'ul', { key: 'list-' + (listSeq++), className: 'dr-list' }, items));
         listBuffer = [];
       };
@@ -1006,11 +954,6 @@ window.__ModuleLoader__.load({
 .dr-para { margin: 0 0 12px; }
 .dr-list { margin: 0 0 14px; padding-left: 22px; }
 .dr-list li { margin: 3px 0; }
-.dr-list li.dr-task { list-style: none; display: flex; align-items: flex-start; gap: 8px; margin-left: -18px; }
-.dr-taskBox { flex: none; box-sizing: border-box; width: 15px; height: 15px; margin-top: 4px; border-radius: 4px; border: 1.5px solid var(--dsw-alias-border-l2); display: inline-flex; align-items: center; justify-content: center; color: #fff; font-size: 10px; font-weight: 700; line-height: 1; }
-.dr-taskBoxDone { background: var(--dsw-alias-brand-primary); border-color: var(--dsw-alias-brand-primary); }
-.dr-taskText { min-width: 0; }
-.dr-taskTextDone { color: var(--dsw-alias-label-secondary); text-decoration: line-through; }
 .dr-quote {
   margin: 0 0 14px; padding: 2px 0 2px 14px;
   border-left: 2px solid var(--dsw-alias-border-l2);
@@ -1119,16 +1062,6 @@ window.__ModuleLoader__.load({
 .dr-lightboxImgActual { max-width: none; max-height: none; cursor: zoom-out; }
 .dr-lightboxCaption { flex: none; text-align: center; font-size: 12.5px; line-height: 1.5; color: rgba(255, 255, 255, .78); padding-top: 8px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 
-.dr-mdBar { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin: 2px 0; }
-.dr-mdBtn { appearance: none; display: inline-flex; align-items: center; justify-content: center; box-sizing: border-box; height: 28px; padding: 0 10px; border: 1px solid var(--dsw-alias-border-l2); border-radius: 8px; background: var(--dsw-alias-bg-layer-1); color: var(--dsw-alias-label-primary); font: inherit; font-size: 12px; line-height: 1; white-space: nowrap; cursor: pointer; transition: border-color 150ms ease, background 150ms ease; }
-.dr-mdBtn:hover { border-color: var(--dsw-alias-brand-primary); background: var(--dsw-alias-bg-layer-2); }
-.dr-mdBtn:active { transform: translateY(1px); }
-.dr-mdBtn:disabled { opacity: .5; cursor: default; }
-.dr-mdBtn:focus-visible { outline: 2px solid var(--dsw-alias-brand-primary); outline-offset: 1px; }
-.dr-mdBtnBold { min-width: 30px; padding: 0 8px; font-family: Georgia, "Times New Roman", serif; font-size: 13.5px; font-weight: 700; }
-.dr-mdBtnPrimary { border-color: var(--dsw-alias-brand-primary); color: var(--dsw-alias-brand-primary); font-weight: 600; }
-.dr-mdSep { width: 1px; height: 18px; background: var(--dsw-alias-border-l2); margin: 0 2px; }
-.dr-mdHint { margin-left: 4px; font-size: 11.5px; color: var(--dsw-alias-label-secondary); }
 .dr-textareaDrag { border-color: var(--dsw-alias-brand-primary); background: var(--dsw-alias-bg-layer-2); box-shadow: 0 0 0 2px color-mix(in srgb, var(--dsw-alias-brand-primary) 20%, transparent); }
 
 .dr-editor { display: flex; flex-direction: column; gap: 20px; max-width: 900px; }
@@ -2174,10 +2107,8 @@ window.__ModuleLoader__.load({
       const [dropIndex, setDropIndex] = useState(null);
       const [hint, setHint] = useState('');
       const [loadSource, setLoadSource] = useState('');
-      const [uploading, setUploading] = useState(false);
       const [dragActive, setDragActive] = useState(false);
       const textareaRef = useRef(null);
-      const fileInputRef = useRef(null);
       const pendingSelectionRef = useRef(null);
       const textRef = useRef(text);
       textRef.current = text;
@@ -2290,22 +2221,6 @@ window.__ModuleLoader__.load({
         setText(result.text);
       }
 
-      function formatBold() {
-        const node = textareaRef.current;
-        const source = textRef.current;
-        const start = node === null ? source.length : node.selectionStart;
-        const end = node === null ? start : node.selectionEnd;
-        applyEdit(wrapSelection(source, start, end, '**', '**'));
-      }
-
-      function formatPrefix(prefix) {
-        const node = textareaRef.current;
-        const source = textRef.current;
-        const start = node === null ? source.length : node.selectionStart;
-        const end = node === null ? start : node.selectionEnd;
-        applyEdit(prefixLinesSelection(source, start, end, prefix));
-      }
-
       function insertAtCursor(block) {
         const source = textRef.current;
         const node = textareaRef.current;
@@ -2337,24 +2252,19 @@ window.__ModuleLoader__.load({
         const files = Array.prototype.slice.call(fileList || []);
         if (files.length === 0) return;
         setError('');
-        setUploading(true);
         const snippets = [];
         const failures = [];
-        try {
-          for (let i = 0; i < files.length; i += 1) {
-            const file = files[i];
-            const displayName = file.name || '文件';
-            setHint('正在导入 ' + (i + 1) + '/' + files.length + '：' + displayName);
-            try {
-              const suggestion = pasted ? pastedFileName(file) : (file.name || 'file');
-              const saved = await uploadAsset(file, suggestion, date);
-              snippets.push(markdownForAsset(saved));
-            } catch (failure) {
-              failures.push(displayName + '：' + (failure && failure.message ? failure.message : '导入失败'));
-            }
+        for (let i = 0; i < files.length; i += 1) {
+          const file = files[i];
+          const displayName = file.name || '文件';
+          setHint('正在导入 ' + (i + 1) + '/' + files.length + '：' + displayName);
+          try {
+            const suggestion = pasted ? pastedFileName(file) : (file.name || 'file');
+            const saved = await uploadAsset(file, suggestion, date);
+            snippets.push(markdownForAsset(saved));
+          } catch (failure) {
+            failures.push(displayName + '：' + (failure && failure.message ? failure.message : '导入失败'));
           }
-        } finally {
-          setUploading(false);
         }
         if (snippets.length > 0) {
           insertAtCursor(snippets.join('\n'));
@@ -2530,41 +2440,6 @@ window.__ModuleLoader__.load({
                 'div',
                 { className: 'dr-field' },
                 h('label', { className: 'dr-label' }, '正文（Markdown，等宽字体）'),
-                h(
-                  'div',
-                  { className: 'dr-mdBar' },
-                  h('button', { type: 'button', className: 'dr-mdBtn dr-mdBtnBold', title: '加粗选中文字（**…**）', onMouseDown: event => event.preventDefault(), onClick: formatBold }, 'B'),
-                  h('button', { type: 'button', className: 'dr-mdBtn', title: '标题（在当前行或选中行前加 ## ）', onMouseDown: event => event.preventDefault(), onClick: () => formatPrefix('## ') }, '标题'),
-                  h('button', { type: 'button', className: 'dr-mdBtn', title: '引用（每行前加 > ）', onMouseDown: event => event.preventDefault(), onClick: () => formatPrefix('> ') }, '引用'),
-                  h('button', { type: 'button', className: 'dr-mdBtn', title: '列表（每行前加 - ）', onMouseDown: event => event.preventDefault(), onClick: () => formatPrefix('- ') }, '列表'),
-                  h('button', { type: 'button', className: 'dr-mdBtn', title: '待办（每行前加 - [ ] ）', onMouseDown: event => event.preventDefault(), onClick: () => formatPrefix('- [ ] ') }, '待办'),
-                  h('span', { className: 'dr-mdSep' }),
-                  h('button', {
-                    type: 'button',
-                    className: 'dr-mdBtn dr-mdBtnPrimary',
-                    disabled: uploading,
-                    title: '选择本机文件，复制进日精进并在光标处插入引用',
-                    onMouseDown: event => event.preventDefault(),
-                    onClick: () => {
-                      if (fileInputRef.current !== null) {
-                        fileInputRef.current.value = '';
-                        fileInputRef.current.click();
-                      }
-                    },
-                  }, uploading ? '导入中…' : '插入文件'),
-                  h('span', { className: 'dr-mdHint' }, '也可以把图片、音频、文档拖进正文框，或直接粘贴截图'),
-                ),
-                h('input', {
-                  ref: fileInputRef,
-                  type: 'file',
-                  multiple: true,
-                  style: { display: 'none' },
-                  onChange: event => {
-                    const files = Array.from(event.target.files || []);
-                    event.target.value = '';
-                    if (files.length > 0) void handleFiles(files, false);
-                  },
-                }),
                 h('textarea', {
                   ref: textareaRef,
                   className: 'dr-textarea' + (dragActive ? ' dr-textareaDrag' : ''),

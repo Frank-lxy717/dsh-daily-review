@@ -13,7 +13,7 @@ if (!source.includes(marker)) {
   console.error('FAIL: client.js export marker not found')
   process.exit(1)
 }
-const patched = source.replace(marker, "return { name: 'daily-review-client', inject: ['slots'], apply, __test: { renderMarkdown, renderInline, destKind, extOf, attachmentInfo, fileNameOf, AudioPlayer, formatTime, ImageLightbox, wrapSelection, prefixLinesSelection, markdownForAsset, pastedFileName } };")
+const patched = source.replace(marker, "return { name: 'daily-review-client', inject: ['slots'], apply, __test: { renderMarkdown, renderInline, destKind, extOf, attachmentInfo, fileNameOf, AudioPlayer, formatTime, ImageLightbox, markdownForAsset, pastedFileName } };")
 
 const fetchCalls = []
 const alerts = []
@@ -78,7 +78,7 @@ if (captured === null) {
   process.exit(1)
 }
 const mod = captured.factory(name => (name === 'react' ? fakeReact : null))
-const { renderMarkdown, destKind, attachmentInfo, fileNameOf, AudioPlayer, formatTime, ImageLightbox, wrapSelection, prefixLinesSelection, markdownForAsset, pastedFileName } = mod.__test
+const { renderMarkdown, destKind, attachmentInfo, fileNameOf, AudioPlayer, formatTime, ImageLightbox, markdownForAsset, pastedFileName } = mod.__test
 const folder = '素材'
 const ctx = { folder }
 
@@ -401,25 +401,7 @@ keydown = windowListeners.get('keydown') || []
 check('unmount removes the keydown listener', keydown.length === 0)
 freshHooks()
 
-// editor helpers: wrap / line prefixes / inserted markdown
-const wrapped = wrapSelection('hello world', 6, 11, '**', '**')
-check('wrapSelection wraps selected text and keeps it selected', wrapped.text === 'hello **world**' && wrapped.text.slice(wrapped.start, wrapped.end) === 'world')
-const emptyWrap = wrapSelection('ab', 1, 1, '**', '**')
-check('wrapSelection with no selection inserts an empty pair and puts the caret in the middle', emptyWrap.text === 'a****b' && emptyWrap.start === 3 && emptyWrap.end === 3)
-const lineOne = prefixLinesSelection('第一行\n第二行', 0, 3, '- ')
-check('prefixLinesSelection prefixes only the touched line', lineOne.text === '- 第一行\n第二行' && lineOne.text.slice(lineOne.start, lineOne.end) === '- 第一行')
-const linesAll = prefixLinesSelection('一\n\n二', 0, 5, '> ')
-check('multi-line prefix skips blank lines inside the selection', linesAll.text === '> 一\n\n> 二' && linesAll.text.slice(linesAll.start, linesAll.end) === '> 一\n\n> 二')
-const todoEmpty = prefixLinesSelection('', 0, 0, '- [ ] ')
-check('todo on an empty line inserts "- [ ] " and leaves the caret after it', todoEmpty.text === '- [ ] ' && todoEmpty.start === 6 && todoEmpty.end === 6)
-const headingCaret = prefixLinesSelection('标题', 1, 1, '## ')
-check('heading on a caret line inserts ## before the line and keeps the caret after the same character', headingCaret.text === '## 标题' && headingCaret.start === 4 && headingCaret.end === 4)
-const headingAgain = prefixLinesSelection('## 标题', 0, 0, '## ')
-const todoAgain = prefixLinesSelection('- [ ] 写稿', 0, 0, '- [ ] ')
-const listAgain = prefixLinesSelection('- 一段', 0, 0, '- ')
-const quoteAgain = prefixLinesSelection('> 引用', 0, 0, '> ')
-check('existing markers are not duplicated', headingAgain.text === '## 标题' && todoAgain.text === '- [ ] 写稿' && listAgain.text === '- 一段' && quoteAgain.text === '> 引用')
-
+// asset import helpers
 const assetImg = markdownForAsset({ name: 'poster 1.PNG', path: '../.assets/2026-12-21/poster 1.PNG' })
 const assetDoc = markdownForAsset({ name: '计算机网络平时作业.docx', path: '../.assets/2026-12-21/计算机网络平时作业.docx' })
 const assetAudio = markdownForAsset({ name: '10月22日 23.m4a', path: '../.assets/2026-12-21/10月22日 23.m4a' })
@@ -431,15 +413,6 @@ check('markdownForAsset: image/audio use ![]() with angle-bracket relative path;
 const insertedTree = renderMarkdown(assetImg + '\n' + assetAudio + '\n' + assetDoc, { folder })
 check('inserted markdown renders as image, custom audio card and attachment card', nodesOf(insertedTree, 'img').length === 1 && walk(insertedTree).some(n => typeof n.type === 'function' && n.type.name === 'AudioPlayer') && nodesOf(insertedTree, 'a').some(a => a.props.className === 'dr-fileCard' && byClass(a, 'dr-fileName')[0]?.children.includes('计算机网络平时作业.docx')))
 check('pasted screenshots get a timestamped name with extension from MIME type', /^粘贴-\d{8}-\d{6}\.png$/.test(pastedFileName({ type: 'image/png', name: 'image.png' })) && /^粘贴-\d{8}-\d{6}\.jpg$/.test(pastedFileName({ type: 'image/jpeg', name: 'whatever' })) && /^粘贴-\d{8}-\d{6}\.dat$/.test(pastedFileName({ type: '', name: 'clip.dat' })), pastedFileName({ type: 'image/png', name: 'image.png' }))
-
-const taskTree = renderMarkdown('- [ ] 写主持稿\n- [x] 录完音\n- 普通条目', { folder })
-const taskItems = nodesOf(taskTree, 'li')
-check('todo lines render as checkbox-style tasks with done state; normal bullets stay normal',
-  taskItems.length === 3 &&
-  taskItems[0].props.className === 'dr-task' && byClass(taskItems[0], 'dr-taskBox')[0]?.children.includes('') && byClass(taskItems[0], 'dr-taskText')[0]?.children.includes('写主持稿') &&
-  taskItems[1].props.className === 'dr-task dr-taskDone' && byClass(taskItems[1], 'dr-taskBoxDone')[0]?.children.includes('✓') && byClass(taskItems[1], 'dr-taskTextDone')[0]?.children.includes('录完音') &&
-  taskItems[2].props.className === undefined && taskItems[2].children.includes('普通条目'),
-  JSON.stringify(taskItems.map(li => ({ cls: li.props.className, kids: li.children }))))
 
 console.log(failures === 0 ? '\n阅读态渲染测试全部通过' : `\n失败 ${failures} 项`)
 if (failures > 0) process.exitCode = 1
