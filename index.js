@@ -1180,47 +1180,105 @@ async function serveMedia(req, res, rootDir, query) {
   stream.pipe(res)
 }
 
-/** Open a local file with the system default program (Electron shell first, then the OS launcher). */
-async function openWithSystem(target) {
-  let electronMessage = ''
+/** Append one line to the local open log; logging must never block opening a file. */
+async function appendOpenLog(line) {
   try {
-    const electron = await import('electron')
-    const shell = electron?.shell ?? electron?.default?.shell
-    if (shell !== undefined && typeof shell.openPath === 'function') {
-      const message = await shell.openPath(target)
-      if (message === '' || message === undefined || message === null) return
-      electronMessage = String(message)
-    }
+    const dir = path.join(os.homedir(), '.dsh')
+    await fs.mkdir(dir, { recursive: true })
+    await fs.appendFile(path.join(dir, 'daily-review-open.log'), `[${new Date().toISOString()}] ${line}\n`, 'utf8')
   } catch {
-    /* not running inside Electron; use the platform launcher */
+    /* ignore */
   }
-  let child
-  try {
-    if (process.platform === 'win32') {
+}
+
+/** Ask Electron to open the file with its default handler. */
+async function openViaElectronShell(target) {
+  const electron = await import('electron')
+  const shell = electron?.shell ?? electron?.default?.shell
+  if (shell === undefined || shell === null || typeof shell.openPath !== 'function') {
+    throw new Error('当前运行时没有 Electron shell.openPath')
+  }
+  const message = await shell.openPath(target)
+  if (message !== '' && message !== undefined && message !== null) throw new Error(String(message))
+}
+
+/** Windows: let PowerShell's Start-Process invoke the file association, and report failures instead of firing and forgetting. */
+function openViaWindowsShell(target) {
+  return new Promise((resolve, reject) => {
+    let child
+    try {
       child = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-Command', 'Start-Process -FilePath $env:DSH_DR_OPEN_TARGET'], {
-        detached: true,
-        stdio: 'ignore',
+        stdio: ['ignore', 'ignore', 'pipe'],
         windowsHide: true,
         env: { ...process.env, DSH_DR_OPEN_TARGET: target },
       })
-    } else if (process.platform === 'darwin') {
-      child = spawn('open', [target], { detached: true, stdio: 'ignore' })
-    } else {
-      child = spawn('xdg-open', [target], { detached: true, stdio: 'ignore' })
+    } catch (error) {
+      reject(error)
+      return
     }
-  } catch (error) {
-    throw new ArchiveError('没能打开这个文件：' + (error instanceof Error ? error.message : String(error)), 'open-failed')
-  }
-  await new Promise((resolve, reject) => {
-    child.once('error', reject)
-    child.once('spawn', () => {
-      child.unref()
-      resolve()
+    let stderr = ''
+    child.stderr.on('data', chunk => {
+      if (stderr.length < 4000) stderr += chunk.toString('utf8')
     })
-  }).catch(error => {
-    const detail = electronMessage !== '' ? electronMessage : (error instanceof Error ? error.message : String(error))
-    throw new ArchiveError('没能打开这个文件：' + detail, 'open-failed')
+    child.once('error', reject)
+    child.once('close', code => {
+      if (code === 0) resolve()
+      else reject(new Error(stderr.trim() === '' ? `PowerShell 退出码 ${code}` : stderr.trim()))
+    })
   })
+}
+
+/** POSIX fallback: hand the path to open / xdg-open. */
+function openViaPlatformLauncher(target) {
+  return new Promise((resolve, reject) => {
+    const command = process.platform === 'darwin' ? 'open' : 'xdg-open'
+    let child
+    try {
+      child = spawn(command, [target], { stdio: 'ignore' })
+    } catch (error) {
+      reject(error)
+      return
+    }
+    let stderr = ''
+    child.once('error', reject)
+    child.on('exit', code => {
+      if (code === 0 || code === null) resolve()
+      else reject(new Error(`${command} 退出码 ${code}${stderr === '' ? '' : '：' + stderr}`))
+    })
+  })
+}
+
+/**
+ * Open a local file with the system default program.
+ * On Windows the PowerShell file-association route goes first (it is what Explorer's
+ * "open" does); the Electron shell is only the fallback. Every attempt leaves a line
+ * in ~/.dsh/daily-review-open.log so "nothing happened" can be told apart from "opened
+ * in a background window".
+ */
+async function openWithSystem(target) {
+  const runtime = process.versions.electron !== undefined ? `electron ${process.versions.electron}` : `node ${process.version}`
+  await appendOpenLog(`open start target="${target}" platform=${process.platform} runtime=${runtime}`)
+  const errors = []
+  const attempt = async (via, action) => {
+    try {
+      await action()
+      await appendOpenLog(`open ok via=${via}`)
+      return true
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+      errors.push(`${via}：${message}`)
+      await appendOpenLog(`open fail via=${via}: ${message}`)
+      return false
+    }
+  }
+  if (process.platform === 'win32') {
+    if (await attempt('windows-shell', () => openViaWindowsShell(target))) return
+    if (await attempt('electron-shell', () => openViaElectronShell(target))) return
+  } else {
+    if (await attempt('electron-shell', () => openViaElectronShell(target))) return
+    if (await attempt('platform-launcher', () => openViaPlatformLauncher(target))) return
+  }
+  throw new ArchiveError('没能打开这个文件：' + errors.join('；'), 'open-failed')
 }
 
 function createApiHandler(archive) {

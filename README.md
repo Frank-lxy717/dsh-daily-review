@@ -69,6 +69,7 @@ updated: 2026-10-26T00:05:00+08:00
 - 路径里有空格、括号时，用尖括号把路径包住：`![图](<C:/Users/example/我的 图/a (1).png>)`。Windows 路径建议写正斜杠 `/`，反斜杠也能认。
 - 相对路径按这一篇所在的文件夹解析（例如「素材」文件夹里的条目写 `poster.png`，就是 `日精进/素材/poster.png`）。
 - 这些媒体通过本机回环路由 `GET /api/dsh-daily-review/media?path=…` 读取，打开文件走 `POST /api/dsh-daily-review/open`；两者都只接受本机回环请求。媒体路由只读白名单里的扩展名，支持 Range（音频可以拖动进度）。
+- Windows 上打开文件走系统的文件关联（PowerShell `Start-Process`），失败时才回退到 Electron shell。每次打开尝试都会记一行到 `~/.dsh/daily-review-open.log`，用来排查「点了没反应」还是「开在了后台」。
 
 ## Agent 工具
 
