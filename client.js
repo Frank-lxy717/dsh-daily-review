@@ -77,6 +77,31 @@ window.__ModuleLoader__.load({
       return api(action + (query === '' ? '' : '?' + query));
     };
 
+    /** Send one picked / dropped / pasted file as raw bytes; the host stores it under <archive>/.assets/<date>/ and returns its relative path. */
+    async function uploadAsset(file, name, date) {
+      const params = new URLSearchParams();
+      params.set('name', name);
+      params.set('date', date);
+      const response = await fetch(API + 'assets/upload?' + params.toString(), {
+        method: 'POST',
+        headers: { 'content-type': file.type || 'application/octet-stream' },
+        body: file,
+      });
+      let payload = null;
+      try {
+        payload = await response.json();
+      } catch {
+        payload = null;
+      }
+      if (!response.ok || payload === null || payload.ok !== true) {
+        const message = payload !== null && typeof payload.error === 'string' ? payload.error : '导入失败（' + response.status + '）';
+        const error = new Error(message);
+        error.code = payload !== null && typeof payload.code === 'string' ? payload.code : 'upload-failed';
+        throw error;
+      }
+      return payload;
+    }
+
     /* ---------------------------------------------------------------- */
     /* local media in entries (images / audio / video, local links)     */
     /* ---------------------------------------------------------------- */
@@ -347,6 +372,161 @@ window.__ModuleLoader__.load({
       );
     }
 
+    /** Full-screen image viewer: Esc / backdrop closes, ← → switch when the entry has more than one image, click or 1:1 toggles actual size. */
+    function ImageLightbox(props) {
+      const images = Array.isArray(props.images) ? props.images : [];
+      const total = images.length;
+      const [index, setIndex] = useState(Math.max(0, Math.min(total - 1, props.index || 0)));
+      const [actual, setActual] = useState(false);
+      const current = images[index] || { src: '', alt: '' };
+
+      const step = (delta) => {
+        if (total <= 1) return;
+        setActual(false);
+        setIndex(previous => (previous + delta + total) % total);
+      };
+
+      useEffect(() => {
+        const onKeyDown = (event) => {
+          if (event.key === 'Escape') {
+            if (typeof event.preventDefault === 'function') event.preventDefault();
+            props.onClose();
+          } else if (event.key === 'ArrowLeft') {
+            if (typeof event.preventDefault === 'function') event.preventDefault();
+            step(-1);
+          } else if (event.key === 'ArrowRight') {
+            if (typeof event.preventDefault === 'function') event.preventDefault();
+            step(1);
+          }
+        };
+        window.addEventListener('keydown', onKeyDown);
+        return () => window.removeEventListener('keydown', onKeyDown);
+      }, [total, props.onClose]);
+
+      return h('div', {
+        className: 'dr-lightbox',
+        role: 'dialog',
+        'aria-modal': 'true',
+        'aria-label': '图片预览',
+        onClick: props.onClose,
+      },
+        h('div', { className: 'dr-lightboxTop', onClick: event => event.stopPropagation() },
+          h('span', { className: 'dr-lightboxCount' }, total > 0 ? (index + 1) + ' / ' + total : ''),
+          h('span', { className: 'dr-lightboxSpacer' }),
+          h('button', {
+            type: 'button',
+            className: 'dr-lightboxBtn',
+            title: actual ? '适应窗口' : '原始大小（也可以直接点图片切换）',
+            onClick: () => setActual(!actual),
+          }, actual ? '适应窗口' : '1:1'),
+          h('button', {
+            type: 'button',
+            className: 'dr-lightboxBtn',
+            title: '关闭（Esc）',
+            'aria-label': '关闭预览',
+            onClick: props.onClose,
+          }, '×'),
+        ),
+        total > 1 ? h('button', {
+          type: 'button',
+          className: 'dr-lightboxNav dr-lightboxPrev',
+          title: '上一张（←）',
+          'aria-label': '上一张',
+          onClick: event => { event.stopPropagation(); step(-1); },
+        }, '‹') : null,
+        h('div', {
+          className: 'dr-lightboxStage' + (actual ? ' dr-lightboxStageActual' : ''),
+          onClick: event => event.stopPropagation(),
+        },
+          h('img', {
+            src: current.src,
+            alt: current.alt || '',
+            className: 'dr-lightboxImg' + (actual ? ' dr-lightboxImgActual' : ''),
+            draggable: false,
+            title: actual ? '点击适应窗口' : '点击看原始大小',
+            onClick: () => setActual(!actual),
+          }),
+        ),
+        total > 1 ? h('button', {
+          type: 'button',
+          className: 'dr-lightboxNav dr-lightboxNext',
+          title: '下一张（→）',
+          'aria-label': '下一张',
+          onClick: event => { event.stopPropagation(); step(1); },
+        }, '›') : null,
+        current.alt ? h('div', { className: 'dr-lightboxCaption', onClick: event => event.stopPropagation() }, current.alt) : null,
+      );
+    }
+
+    /* ---------------------------------------------------------------- */
+    /* editor helpers: asset references and markdown formatting         */
+    /* ---------------------------------------------------------------- */
+
+    /** Name used for a pasted screenshot / clipboard image; the host adds -2, -3 on collisions. */
+    function pastedFileName(file) {
+      const now = new Date();
+      const stamp = now.getFullYear() + pad2(now.getMonth() + 1) + pad2(now.getDate()) + '-' + pad2(now.getHours()) + pad2(now.getMinutes()) + pad2(now.getSeconds());
+      const mime = String((file && file.type) || '').toLowerCase();
+      const byMime = { 'image/png': 'png', 'image/jpeg': 'jpg', 'image/jpg': 'jpg', 'image/webp': 'webp', 'image/gif': 'gif', 'image/bmp': 'bmp', 'image/svg+xml': 'svg', 'image/avif': 'avif' };
+      let ext = byMime[mime] || '';
+      if (ext === '') {
+        const match = /\.([a-zA-Z0-9]{1,8})$/.exec(String((file && file.name) || ''));
+        ext = match === null ? 'bin' : match[1].toLowerCase();
+      }
+      return '粘贴-' + stamp + '.' + ext;
+    }
+
+    /** Markdown inserted for an imported file: media embeds (![]), everything else becomes an attachment card ([]). */
+    function markdownForAsset(saved) {
+      const name = String(saved && saved.name ? saved.name : '文件');
+      const label = name.replace(/[\[\]\r\n]/g, ' ').trim() || '文件';
+      const ext = extOf(name);
+      const isMedia = IMAGE_EXT.test(ext) || AUDIO_EXT.test(ext) || VIDEO_EXT.test(ext);
+      return (isMedia ? '![' : '[') + label + '](<' + String(saved && saved.path ? saved.path : '') + '>)';
+    }
+
+    /** Wrap the selected text (or insert an empty pair and put the caret between them). */
+    function wrapSelection(source, start, end, before, after) {
+      const length = source.length;
+      const from = Math.max(0, Math.min(length, start));
+      const to = Math.max(from, Math.min(length, end));
+      const selected = source.slice(from, to);
+      const text = source.slice(0, from) + before + selected + after + source.slice(to);
+      if (selected === '') return { text, start: from + before.length, end: from + before.length };
+      return { text, start: from + before.length, end: from + before.length + selected.length };
+    }
+
+    /** Prefix the lines touched by the selection (or the caret's line). Existing markers are not duplicated. Empty lines inside a multi-line selection are left alone. */
+    function prefixLinesSelection(source, start, end, prefix) {
+      const length = source.length;
+      const from = Math.max(0, Math.min(length, start));
+      const to = Math.max(from, Math.min(length, end));
+      const lineStart = source.lastIndexOf('\n', from - 1) + 1;
+      let effectiveEnd = to;
+      if (to > from && source[to - 1] === '\n') effectiveEnd = to - 1;
+      const nextNewline = source.indexOf('\n', effectiveEnd);
+      const lineEnd = nextNewline < 0 ? length : nextNewline;
+      const block = source.slice(lineStart, lineEnd);
+      const lines = block.split('\n');
+      const singleEmpty = lines.length === 1 && lines[0].trim() === '';
+      let changed = false;
+      const nextLines = lines.map((line) => {
+        if (!singleEmpty && line.trim() === '') return line;
+        const already = prefix === '## ' ? /^\s*#{1,6}\s/.test(line) : line.startsWith(prefix);
+        if (already) return line;
+        changed = true;
+        return prefix + line;
+      });
+      if (!changed) return { text: source, start: from, end: to };
+      const nextBlock = nextLines.join('\n');
+      const text = source.slice(0, lineStart) + nextBlock + source.slice(lineEnd);
+      if (from === to) {
+        const caret = Math.max(lineStart, Math.min(lineStart + nextBlock.length, from + nextBlock.length - block.length));
+        return { text, start: caret, end: caret };
+      }
+      return { text, start: lineStart, end: lineStart + nextBlock.length };
+    }
+
     /** Split `![alt](dest)` / `[label](dest)` into parts. */
     function parseBracketToken(token) {
       const image = token.startsWith('!');
@@ -495,6 +675,22 @@ window.__ModuleLoader__.load({
     /* markdown renderer (small, dependency free)                        */
     /* ---------------------------------------------------------------- */
 
+    /** Create an inline image and register it in the entry's image list so the reader can open a lightbox. */
+    function imageNode(key, src, alt, ctx) {
+      let index = -1;
+      if (ctx && Array.isArray(ctx.images)) {
+        index = ctx.images.length;
+        ctx.images.push({ src: src, alt: alt || '' });
+      }
+      const zoomable = index >= 0 && typeof ctx.onImageOpen === 'function';
+      const props = { key, src: src, alt: alt || '', className: 'dr-img' + (zoomable ? ' dr-imgZoomable' : ''), loading: 'lazy' };
+      if (zoomable) {
+        props.title = '点击看大图';
+        props.onClick = () => ctx.onImageOpen(index);
+      }
+      return h('img', props);
+    }
+
     function renderInline(text, keyPrefix, ctx) {
       const nodes = [];
       const pattern = /(!\[[^\]]*\]\(<[^>]+>\)|!\[[^\]]*\]\([^)]+\)|\*\*[^*]+\*\*|__[^_]+__|`[^`]+`|\*[^*\n]+\*|_[^_\n]+_|\[[^\]]+\]\(<[^>]+>\)|\[[^\]]+\]\([^)]+\)|https?:\/\/[^\s)]+)/g;
@@ -510,7 +706,7 @@ window.__ModuleLoader__.load({
           if (image === null) {
             nodes.push(token);
           } else if (destKind(image.dest) === 'external') {
-            nodes.push(h('img', { key, src: image.dest, alt: image.label, className: 'dr-img', loading: 'lazy' }));
+            nodes.push(imageNode(key, image.dest, image.label, ctx));
           } else {
             const ext = extOf(image.dest);
             if (AUDIO_EXT.test(ext)) {
@@ -518,7 +714,7 @@ window.__ModuleLoader__.load({
             } else if (VIDEO_EXT.test(ext)) {
               nodes.push(h('video', { key, controls: true, preload: 'metadata', className: 'dr-video', src: mediaUrl(image.dest, ctx) }));
             } else if (IMAGE_EXT.test(ext)) {
-              nodes.push(h('img', { key, src: mediaUrl(image.dest, ctx), alt: image.label, className: 'dr-img', loading: 'lazy' }));
+              nodes.push(imageNode(key, mediaUrl(image.dest, ctx), image.label, ctx));
             } else {
               nodes.push(attachmentCard(key, image.dest, image.label, ctx));
             }
@@ -561,8 +757,18 @@ window.__ModuleLoader__.load({
 
       const flushList = () => {
         if (listBuffer.length === 0) return;
-        const items = listBuffer.map((item, position) =>
-          h('li', { key: 'li-' + index + '-' + position }, renderInline(item, 'li-' + index + '-' + position, ctx)));
+        const items = listBuffer.map((item, position) => {
+          const liKey = 'li-' + index + '-' + position;
+          const task = /^\[([ xX])\]\s+(.*)$/.exec(item);
+          if (task !== null) {
+            const done = task[1].toLowerCase() === 'x';
+            return h('li', { key: liKey, className: 'dr-task' + (done ? ' dr-taskDone' : '') },
+              h('span', { className: 'dr-taskBox' + (done ? ' dr-taskBoxDone' : ''), 'aria-hidden': 'true' }, done ? '✓' : ''),
+              h('span', { className: 'dr-taskText' + (done ? ' dr-taskTextDone' : '') }, renderInline(task[2], liKey + '-text', ctx)),
+            );
+          }
+          return h('li', { key: liKey }, renderInline(item, liKey, ctx));
+        });
         out.push(h(listOrdered ? 'ol' : 'ul', { key: 'list-' + (listSeq++), className: 'dr-list' }, items));
         listBuffer = [];
       };
@@ -800,6 +1006,11 @@ window.__ModuleLoader__.load({
 .dr-para { margin: 0 0 12px; }
 .dr-list { margin: 0 0 14px; padding-left: 22px; }
 .dr-list li { margin: 3px 0; }
+.dr-list li.dr-task { list-style: none; display: flex; align-items: flex-start; gap: 8px; margin-left: -18px; }
+.dr-taskBox { flex: none; box-sizing: border-box; width: 15px; height: 15px; margin-top: 4px; border-radius: 4px; border: 1.5px solid var(--dsw-alias-border-l2); display: inline-flex; align-items: center; justify-content: center; color: #fff; font-size: 10px; font-weight: 700; line-height: 1; }
+.dr-taskBoxDone { background: var(--dsw-alias-brand-primary); border-color: var(--dsw-alias-brand-primary); }
+.dr-taskText { min-width: 0; }
+.dr-taskTextDone { color: var(--dsw-alias-label-secondary); text-decoration: line-through; }
 .dr-quote {
   margin: 0 0 14px; padding: 2px 0 2px 14px;
   border-left: 2px solid var(--dsw-alias-border-l2);
@@ -887,6 +1098,38 @@ window.__ModuleLoader__.load({
 .dr-fileMeta { font-size: 12px; line-height: 1.35; color: var(--dsw-alias-label-secondary); }
 .dr-fileAction { flex: none; margin-left: 4px; font-size: 12.5px; font-weight: 500; color: var(--dsw-alias-brand-primary); white-space: nowrap; }
 .dr-fileCard:hover .dr-fileAction { text-decoration: underline; }
+.dr-imgZoomable { cursor: zoom-in; transition: filter 150ms ease, box-shadow 150ms ease; }
+.dr-imgZoomable:hover { filter: brightness(.97); box-shadow: 0 6px 22px rgba(0, 0, 0, .14); }
+
+.dr-lightbox { position: fixed; inset: 0; z-index: 300; box-sizing: border-box; display: flex; flex-direction: column; padding: 16px 20px 14px; background: rgba(14, 16, 22, .9); backdrop-filter: blur(10px); color: #fff; }
+.dr-lightboxTop { flex: none; display: flex; align-items: center; gap: 8px; height: 38px; }
+.dr-lightboxCount { font-size: 13px; color: rgba(255, 255, 255, .82); font-variant-numeric: tabular-nums; letter-spacing: .02em; }
+.dr-lightboxSpacer { flex: 1; }
+.dr-lightboxBtn { appearance: none; box-sizing: border-box; height: 32px; min-width: 32px; padding: 0 12px; display: inline-flex; align-items: center; justify-content: center; border: 1px solid rgba(255, 255, 255, .24); border-radius: 10px; background: rgba(255, 255, 255, .08); color: #fff; font: inherit; font-size: 12.5px; line-height: 1; cursor: pointer; transition: background 150ms ease; }
+.dr-lightboxBtn:hover { background: rgba(255, 255, 255, .18); }
+.dr-lightboxBtn:focus-visible { outline: 2px solid #fff; outline-offset: 2px; }
+.dr-lightboxNav { position: absolute; top: 50%; transform: translateY(-50%); z-index: 2; width: 42px; height: 64px; padding: 0; display: inline-flex; align-items: center; justify-content: center; border: 0; border-radius: 14px; background: rgba(0, 0, 0, .38); color: #fff; font-size: 34px; line-height: 1; cursor: pointer; transition: background 150ms ease; }
+.dr-lightboxNav:hover { background: rgba(0, 0, 0, .62); }
+.dr-lightboxNav:focus-visible { outline: 2px solid #fff; outline-offset: 2px; }
+.dr-lightboxPrev { left: 12px; }
+.dr-lightboxNext { right: 12px; }
+.dr-lightboxStage { flex: 1 1 auto; min-width: 0; min-height: 0; display: flex; overflow: hidden; padding: 8px 56px 4px; box-sizing: border-box; overscroll-behavior: contain; }
+.dr-lightboxStageActual { overflow: auto; }
+.dr-lightboxImg { flex: none; display: block; margin: auto; max-width: 100%; max-height: 100%; width: auto; height: auto; object-fit: contain; border-radius: 8px; box-shadow: 0 18px 60px rgba(0, 0, 0, .45); cursor: zoom-in; user-select: none; }
+.dr-lightboxImgActual { max-width: none; max-height: none; cursor: zoom-out; }
+.dr-lightboxCaption { flex: none; text-align: center; font-size: 12.5px; line-height: 1.5; color: rgba(255, 255, 255, .78); padding-top: 8px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+.dr-mdBar { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin: 2px 0; }
+.dr-mdBtn { appearance: none; display: inline-flex; align-items: center; justify-content: center; box-sizing: border-box; height: 28px; padding: 0 10px; border: 1px solid var(--dsw-alias-border-l2); border-radius: 8px; background: var(--dsw-alias-bg-layer-1); color: var(--dsw-alias-label-primary); font: inherit; font-size: 12px; line-height: 1; white-space: nowrap; cursor: pointer; transition: border-color 150ms ease, background 150ms ease; }
+.dr-mdBtn:hover { border-color: var(--dsw-alias-brand-primary); background: var(--dsw-alias-bg-layer-2); }
+.dr-mdBtn:active { transform: translateY(1px); }
+.dr-mdBtn:disabled { opacity: .5; cursor: default; }
+.dr-mdBtn:focus-visible { outline: 2px solid var(--dsw-alias-brand-primary); outline-offset: 1px; }
+.dr-mdBtnBold { min-width: 30px; padding: 0 8px; font-family: Georgia, "Times New Roman", serif; font-size: 13.5px; font-weight: 700; }
+.dr-mdBtnPrimary { border-color: var(--dsw-alias-brand-primary); color: var(--dsw-alias-brand-primary); font-weight: 600; }
+.dr-mdSep { width: 1px; height: 18px; background: var(--dsw-alias-border-l2); margin: 0 2px; }
+.dr-mdHint { margin-left: 4px; font-size: 11.5px; color: var(--dsw-alias-label-secondary); }
+.dr-textareaDrag { border-color: var(--dsw-alias-brand-primary); background: var(--dsw-alias-bg-layer-2); box-shadow: 0 0 0 2px color-mix(in srgb, var(--dsw-alias-brand-primary) 20%, transparent); }
 
 .dr-editor { display: flex; flex-direction: column; gap: 20px; max-width: 900px; }
 .dr-field { display: flex; flex-direction: column; gap: 7px; }
@@ -1832,6 +2075,9 @@ window.__ModuleLoader__.load({
 
     function Reader(props) {
       const entry = props.entry;
+      const [lightbox, setLightbox] = useState(null);
+      const images = [];
+      const mediaCtx = { folder: entry.folder, images, onImageOpen: index => setLightbox(index) };
       return h(
         React.Fragment,
         null,
@@ -1874,10 +2120,15 @@ window.__ModuleLoader__.load({
                 h('span', null, entry.words + ' 字'),
                 h('span', null, '更新于 ' + (timeOf(entry.updated) || '—')),
               ),
-              h('div', { className: 'dr-readerBody' }, renderMarkdown(entry.body, { folder: entry.folder })),
+              h('div', { className: 'dr-readerBody' }, renderMarkdown(entry.body, mediaCtx)),
             ),
           ),
         ),
+        lightbox === null ? null : h(ImageLightbox, {
+          images,
+          index: lightbox,
+          onClose: () => setLightbox(null),
+        }),
       );
     }
 
@@ -1923,7 +2174,13 @@ window.__ModuleLoader__.load({
       const [dropIndex, setDropIndex] = useState(null);
       const [hint, setHint] = useState('');
       const [loadSource, setLoadSource] = useState('');
+      const [uploading, setUploading] = useState(false);
+      const [dragActive, setDragActive] = useState(false);
       const textareaRef = useRef(null);
+      const fileInputRef = useRef(null);
+      const pendingSelectionRef = useRef(null);
+      const textRef = useRef(text);
+      textRef.current = text;
 
       const parts = splitBody(text);
       const blocks = parts.blocks;
@@ -1946,6 +2203,19 @@ window.__ModuleLoader__.load({
         const timer = setTimeout(() => setHint(''), 3200);
         return () => clearTimeout(timer);
       }, [hint]);
+
+      useEffect(() => {
+        const node = textareaRef.current;
+        const selection = pendingSelectionRef.current;
+        if (node === null || selection === null) return;
+        pendingSelectionRef.current = null;
+        node.focus();
+        try {
+          node.setSelectionRange(selection.start, selection.end);
+        } catch {
+          /* older engines */
+        }
+      }, [text]);
 
       function commit(nextParts) {
         setText(joinBody(nextParts));
@@ -2011,6 +2281,86 @@ window.__ModuleLoader__.load({
         commit({ preface: parts.preface, blocks: next });
         setAdding(false);
         setAddValue('');
+      }
+
+      function applyEdit(result) {
+        if (result === null) return;
+        pendingSelectionRef.current = { start: result.start, end: result.end };
+        textRef.current = result.text;
+        setText(result.text);
+      }
+
+      function formatBold() {
+        const node = textareaRef.current;
+        const source = textRef.current;
+        const start = node === null ? source.length : node.selectionStart;
+        const end = node === null ? start : node.selectionEnd;
+        applyEdit(wrapSelection(source, start, end, '**', '**'));
+      }
+
+      function formatPrefix(prefix) {
+        const node = textareaRef.current;
+        const source = textRef.current;
+        const start = node === null ? source.length : node.selectionStart;
+        const end = node === null ? start : node.selectionEnd;
+        applyEdit(prefixLinesSelection(source, start, end, prefix));
+      }
+
+      function insertAtCursor(block) {
+        const source = textRef.current;
+        const node = textareaRef.current;
+        const start = node !== null && typeof node.selectionStart === 'number' ? node.selectionStart : source.length;
+        const end = node !== null && typeof node.selectionEnd === 'number' ? node.selectionEnd : start;
+        const before = source.slice(0, start);
+        const after = source.slice(end);
+        const prefix = before === '' || before.endsWith('\n') ? '' : '\n';
+        const suffix = after === '' || after.startsWith('\n') ? '' : '\n';
+        const insertion = prefix + block + suffix;
+        const next = before + insertion + after;
+        const caret = before.length + insertion.length;
+        applyEdit({ text: next, start: caret, end: caret });
+      }
+
+      function dragHasFiles(event) {
+        const dt = event && event.dataTransfer;
+        if (!dt) return false;
+        if (dt.files && dt.files.length > 0) return true;
+        if (dt.types) {
+          for (let i = 0; i < dt.types.length; i += 1) {
+            if (dt.types[i] === 'Files') return true;
+          }
+        }
+        return false;
+      }
+
+      async function handleFiles(fileList, pasted) {
+        const files = Array.prototype.slice.call(fileList || []);
+        if (files.length === 0) return;
+        setError('');
+        setUploading(true);
+        const snippets = [];
+        const failures = [];
+        try {
+          for (let i = 0; i < files.length; i += 1) {
+            const file = files[i];
+            const displayName = file.name || '文件';
+            setHint('正在导入 ' + (i + 1) + '/' + files.length + '：' + displayName);
+            try {
+              const suggestion = pasted ? pastedFileName(file) : (file.name || 'file');
+              const saved = await uploadAsset(file, suggestion, date);
+              snippets.push(markdownForAsset(saved));
+            } catch (failure) {
+              failures.push(displayName + '：' + (failure && failure.message ? failure.message : '导入失败'));
+            }
+          }
+        } finally {
+          setUploading(false);
+        }
+        if (snippets.length > 0) {
+          insertAtCursor(snippets.join('\n'));
+          setHint('已把 ' + snippets.length + ' 个文件存进日精进，引用已经插到正文里');
+        }
+        if (failures.length > 0) setError('有 ' + failures.length + ' 个文件没有导入：' + failures.join('；'));
       }
 
       async function save() {
@@ -2180,12 +2530,86 @@ window.__ModuleLoader__.load({
                 'div',
                 { className: 'dr-field' },
                 h('label', { className: 'dr-label' }, '正文（Markdown，等宽字体）'),
+                h(
+                  'div',
+                  { className: 'dr-mdBar' },
+                  h('button', { type: 'button', className: 'dr-mdBtn dr-mdBtnBold', title: '加粗选中文字（**…**）', onMouseDown: event => event.preventDefault(), onClick: formatBold }, 'B'),
+                  h('button', { type: 'button', className: 'dr-mdBtn', title: '标题（在当前行或选中行前加 ## ）', onMouseDown: event => event.preventDefault(), onClick: () => formatPrefix('## ') }, '标题'),
+                  h('button', { type: 'button', className: 'dr-mdBtn', title: '引用（每行前加 > ）', onMouseDown: event => event.preventDefault(), onClick: () => formatPrefix('> ') }, '引用'),
+                  h('button', { type: 'button', className: 'dr-mdBtn', title: '列表（每行前加 - ）', onMouseDown: event => event.preventDefault(), onClick: () => formatPrefix('- ') }, '列表'),
+                  h('button', { type: 'button', className: 'dr-mdBtn', title: '待办（每行前加 - [ ] ）', onMouseDown: event => event.preventDefault(), onClick: () => formatPrefix('- [ ] ') }, '待办'),
+                  h('span', { className: 'dr-mdSep' }),
+                  h('button', {
+                    type: 'button',
+                    className: 'dr-mdBtn dr-mdBtnPrimary',
+                    disabled: uploading,
+                    title: '选择本机文件，复制进日精进并在光标处插入引用',
+                    onMouseDown: event => event.preventDefault(),
+                    onClick: () => {
+                      if (fileInputRef.current !== null) {
+                        fileInputRef.current.value = '';
+                        fileInputRef.current.click();
+                      }
+                    },
+                  }, uploading ? '导入中…' : '插入文件'),
+                  h('span', { className: 'dr-mdHint' }, '也可以把图片、音频、文档拖进正文框，或直接粘贴截图'),
+                ),
+                h('input', {
+                  ref: fileInputRef,
+                  type: 'file',
+                  multiple: true,
+                  style: { display: 'none' },
+                  onChange: event => {
+                    const files = Array.from(event.target.files || []);
+                    event.target.value = '';
+                    if (files.length > 0) void handleFiles(files, false);
+                  },
+                }),
                 h('textarea', {
                   ref: textareaRef,
-                  className: 'dr-textarea',
+                  className: 'dr-textarea' + (dragActive ? ' dr-textareaDrag' : ''),
                   value: text,
                   spellCheck: false,
-                  onChange: event => setText(event.target.value),
+                  onChange: event => {
+                    textRef.current = event.target.value;
+                    setText(event.target.value);
+                  },
+                  onPaste: event => {
+                    const data = event.clipboardData;
+                    if (!data || !data.items) return;
+                    const files = [];
+                    for (let i = 0; i < data.items.length; i += 1) {
+                      const item = data.items[i];
+                      if (item.kind === 'file') {
+                        const file = item.getAsFile();
+                        if (file !== null) files.push(file);
+                      }
+                    }
+                    if (files.length === 0) return;
+                    const plain = typeof data.getData === 'function' ? data.getData('text/plain') : '';
+                    if (plain && plain.trim() !== '') return;
+                    event.preventDefault();
+                    void handleFiles(files, true);
+                  },
+                  onDragEnter: event => {
+                    if (!dragHasFiles(event)) return;
+                    event.preventDefault();
+                    setDragActive(true);
+                  },
+                  onDragOver: event => {
+                    if (!dragHasFiles(event)) return;
+                    event.preventDefault();
+                    if (event.dataTransfer) event.dataTransfer.dropEffect = 'copy';
+                    setDragActive(true);
+                  },
+                  onDragLeave: () => setDragActive(false),
+                  onDrop: event => {
+                    if (!dragHasFiles(event)) return;
+                    event.preventDefault();
+                    setDragActive(false);
+                    const files = event.dataTransfer && event.dataTransfer.files ? Array.from(event.dataTransfer.files) : [];
+                    if (files.length > 0) void handleFiles(files, false);
+                  },
                 }),
                 h('div', { className: 'dr-sub' },
                   length + ' 字符' + (long ? ' · 超过 200KB，列表摘要只会取前 200 字' : '') + ' · 每个板块用「## 板块名」开头'),

@@ -13,14 +13,15 @@ if (!source.includes(marker)) {
   console.error('FAIL: client.js export marker not found')
   process.exit(1)
 }
-const patched = source.replace(marker, "return { name: 'daily-review-client', inject: ['slots'], apply, __test: { renderMarkdown, renderInline, destKind, extOf, attachmentInfo, fileNameOf, AudioPlayer, formatTime } };")
+const patched = source.replace(marker, "return { name: 'daily-review-client', inject: ['slots'], apply, __test: { renderMarkdown, renderInline, destKind, extOf, attachmentInfo, fileNameOf, AudioPlayer, formatTime, ImageLightbox, wrapSelection, prefixLinesSelection, markdownForAsset, pastedFileName } };")
 
 const fetchCalls = []
 const alerts = []
 let fetchImpl = async () => ({ ok: true, status: 200, json: async () => ({ opened: true }) })
 let captured = null
 
-const hookRuntime = { states: [], refs: [], index: 0 }
+const hookRuntime = { states: [], refs: [], effects: [], index: 0 }
+const windowListeners = new Map()
 const fakeReact = {
   createElement(type, props, ...children) {
     return { type, props: props ?? {}, children: children.flat(Infinity).filter(c => c !== null && c !== undefined && c !== false) }
@@ -36,7 +37,7 @@ const fakeReact = {
     if (!(i in hookRuntime.refs)) hookRuntime.refs[i] = { current: initial }
     return hookRuntime.refs[i]
   },
-  useEffect() {},
+  useEffect(fn) { hookRuntime.index++; hookRuntime.effects.push(fn) },
   useMemo(factory) { return factory() },
   useCallback(fn) { return fn },
 }
@@ -52,6 +53,8 @@ const sandbox = {
       load(definition) { captured = definition },
     },
     alert(message) { alerts.push(message) },
+    addEventListener(type, handler) { const list = windowListeners.get(type) || []; list.push(handler); windowListeners.set(type, list) },
+    removeEventListener(type, handler) { const list = windowListeners.get(type) || []; const at = list.indexOf(handler); if (at >= 0) list.splice(at, 1) },
   },
   fetch: async (url, options) => {
     fetchCalls.push({ url, options })
@@ -75,7 +78,7 @@ if (captured === null) {
   process.exit(1)
 }
 const mod = captured.factory(name => (name === 'react' ? fakeReact : null))
-const { renderMarkdown, destKind, attachmentInfo, fileNameOf, AudioPlayer, formatTime } = mod.__test
+const { renderMarkdown, destKind, attachmentInfo, fileNameOf, AudioPlayer, formatTime, ImageLightbox, wrapSelection, prefixLinesSelection, markdownForAsset, pastedFileName } = mod.__test
 const folder = '素材'
 const ctx = { folder }
 
@@ -316,6 +319,127 @@ const failedUi = AudioPlayer({ src: audioSrc, title: audioTitle })
 const failedCard = byClass(failedUi, 'dr-audioCard')[0]
 const failedError = byClass(failedUi, 'dr-audioError')[0]
 check('failed state: error class and message shown under the progress bar', failedCard.props.className.includes('dr-audioFailed') && failedError !== undefined && failedError.children.includes('这个音频播放不了，可能格式不支持或文件已移动。'))
+
+// image registration + lightbox
+const openedIndexes = []
+const galleryCtx = { folder, images: [], onImageOpen: index => openedIndexes.push(index) }
+const zoomTree = renderMarkdown('![第一张](a.png)\n\n![第二张](https://example.com/b.png)', galleryCtx)
+const zoomImgs = nodesOf(zoomTree, 'img')
+check('reader context registers images in order and marks them zoomable',
+  zoomImgs.length === 2 && galleryCtx.images.length === 2 && galleryCtx.images[0].src.includes('/api/dsh-daily-review/media?') && galleryCtx.images[1].src === 'https://example.com/b.png' &&
+  zoomImgs.every(img => img.props.className.includes('dr-imgZoomable') && img.props.title === '点击看大图' && typeof img.props.onClick === 'function'))
+zoomImgs[1].props.onClick()
+check('clicking an image asks the reader to open that image index', openedIndexes.length === 1 && openedIndexes[0] === 1, JSON.stringify(openedIndexes))
+
+function freshHooks() {
+  hookRuntime.index = 0
+  hookRuntime.states.length = 0
+  hookRuntime.refs.length = 0
+  hookRuntime.effects.length = 0
+  windowListeners.clear()
+}
+
+const gallery = [
+  { src: '/api/dsh-daily-review/media?path=a.png', alt: '海报 A' },
+  { src: 'https://example.com/b.png', alt: '海报 B' },
+  { src: '/api/dsh-daily-review/media?path=c.jpg', alt: '' },
+]
+let closedCount = 0
+const closeLightbox = () => { closedCount += 1 }
+freshHooks()
+let lb = ImageLightbox({ images: gallery, index: 0, onClose: closeLightbox })
+let lbButtons = nodesOf(lb, 'button')
+let lbImg = nodesOf(lb, 'img')[0]
+let countText = byClass(lb, 'dr-lightboxCount')[0]
+let caption = byClass(lb, 'dr-lightboxCaption')[0]
+const findBtn = (tree, title) => nodesOf(tree, 'button').find(button => button.props.title === title)
+check('lightbox opens on the clicked image: counter, caption, fit image, 4 controls (prev/next/zoom/close)',
+  byClass(lb, 'dr-lightbox').length === 1 && countText.children.includes('1 / 3') &&
+  lbImg.props.src === gallery[0].src && lbImg.props.alt === '海报 A' && !lbImg.props.className.includes('Actual') &&
+  caption.children.includes('海报 A') && lbButtons.length === 4 &&
+  findBtn(lb, '上一张（←）') !== undefined && findBtn(lb, '下一张（→）') !== undefined &&
+  findBtn(lb, '关闭（Esc）') !== undefined && nodesOf(lb, 'button').some(b => b.children.includes('1:1')))
+
+findBtn(lb, '下一张（→）').props.onClick({ stopPropagation() {} })
+hookRuntime.index = 0
+lb = ImageLightbox({ images: gallery, index: 0, onClose: closeLightbox })
+lbImg = nodesOf(lb, 'img')[0]
+check('next button moves to image 2 / 3 with its caption', byClass(lb, 'dr-lightboxCount')[0].children.includes('2 / 3') && lbImg.props.src === gallery[1].src && lbImg.props.alt === '海报 B')
+
+lbImg.props.onClick()
+hookRuntime.index = 0
+lb = ImageLightbox({ images: gallery, index: 0, onClose: closeLightbox })
+lbImg = nodesOf(lb, 'img')[0]
+check('clicking the image toggles actual size; the zoom button switches to "适应窗口"',
+  lbImg.props.className.includes('dr-lightboxImgActual') && byClass(lb, 'dr-lightboxStageActual').length === 1 &&
+  findBtn(lb, '适应窗口') !== undefined)
+
+// keyboard: mount registers listener, arrows step and wrap around, Esc closes
+freshHooks()
+closedCount = 0
+lb = ImageLightbox({ images: gallery, index: 0, onClose: closeLightbox })
+const cleanups = hookRuntime.effects.map(fn => fn())
+let keydown = windowListeners.get('keydown') || []
+check('lightbox mounts one window keydown listener', keydown.length === 1)
+const pressKey = key => keydown[0]({ key, preventDefault() {} })
+pressKey('ArrowRight')
+hookRuntime.index = 0
+lb = ImageLightbox({ images: gallery, index: 0, onClose: closeLightbox })
+check('ArrowRight goes to the next image', byClass(lb, 'dr-lightboxCount')[0].children.includes('2 / 3'))
+pressKey('ArrowLeft')
+hookRuntime.index = 0
+lb = ImageLightbox({ images: gallery, index: 0, onClose: closeLightbox })
+check('ArrowLeft goes back', byClass(lb, 'dr-lightboxCount')[0].children.includes('1 / 3'))
+pressKey('ArrowLeft')
+hookRuntime.index = 0
+lb = ImageLightbox({ images: gallery, index: 0, onClose: closeLightbox })
+check('ArrowLeft on the first image wraps to the last', byClass(lb, 'dr-lightboxCount')[0].children.includes('3 / 3'))
+pressKey('Escape')
+check('Escape calls onClose', closedCount === 1, 'closedCount=' + closedCount)
+for (const dispose of cleanups) if (typeof dispose === 'function') dispose()
+keydown = windowListeners.get('keydown') || []
+check('unmount removes the keydown listener', keydown.length === 0)
+freshHooks()
+
+// editor helpers: wrap / line prefixes / inserted markdown
+const wrapped = wrapSelection('hello world', 6, 11, '**', '**')
+check('wrapSelection wraps selected text and keeps it selected', wrapped.text === 'hello **world**' && wrapped.text.slice(wrapped.start, wrapped.end) === 'world')
+const emptyWrap = wrapSelection('ab', 1, 1, '**', '**')
+check('wrapSelection with no selection inserts an empty pair and puts the caret in the middle', emptyWrap.text === 'a****b' && emptyWrap.start === 3 && emptyWrap.end === 3)
+const lineOne = prefixLinesSelection('第一行\n第二行', 0, 3, '- ')
+check('prefixLinesSelection prefixes only the touched line', lineOne.text === '- 第一行\n第二行' && lineOne.text.slice(lineOne.start, lineOne.end) === '- 第一行')
+const linesAll = prefixLinesSelection('一\n\n二', 0, 5, '> ')
+check('multi-line prefix skips blank lines inside the selection', linesAll.text === '> 一\n\n> 二' && linesAll.text.slice(linesAll.start, linesAll.end) === '> 一\n\n> 二')
+const todoEmpty = prefixLinesSelection('', 0, 0, '- [ ] ')
+check('todo on an empty line inserts "- [ ] " and leaves the caret after it', todoEmpty.text === '- [ ] ' && todoEmpty.start === 6 && todoEmpty.end === 6)
+const headingCaret = prefixLinesSelection('标题', 1, 1, '## ')
+check('heading on a caret line inserts ## before the line and keeps the caret after the same character', headingCaret.text === '## 标题' && headingCaret.start === 4 && headingCaret.end === 4)
+const headingAgain = prefixLinesSelection('## 标题', 0, 0, '## ')
+const todoAgain = prefixLinesSelection('- [ ] 写稿', 0, 0, '- [ ] ')
+const listAgain = prefixLinesSelection('- 一段', 0, 0, '- ')
+const quoteAgain = prefixLinesSelection('> 引用', 0, 0, '> ')
+check('existing markers are not duplicated', headingAgain.text === '## 标题' && todoAgain.text === '- [ ] 写稿' && listAgain.text === '- 一段' && quoteAgain.text === '> 引用')
+
+const assetImg = markdownForAsset({ name: 'poster 1.PNG', path: '../.assets/2026-12-21/poster 1.PNG' })
+const assetDoc = markdownForAsset({ name: '计算机网络平时作业.docx', path: '../.assets/2026-12-21/计算机网络平时作业.docx' })
+const assetAudio = markdownForAsset({ name: '10月22日 23.m4a', path: '../.assets/2026-12-21/10月22日 23.m4a' })
+check('markdownForAsset: image/audio use ![]() with angle-bracket relative path; docs use []() for the attachment card',
+  assetImg === '![poster 1.PNG](<../.assets/2026-12-21/poster 1.PNG>)' &&
+  assetAudio === '![10月22日 23.m4a](<../.assets/2026-12-21/10月22日 23.m4a>)' &&
+  assetDoc === '[计算机网络平时作业.docx](<../.assets/2026-12-21/计算机网络平时作业.docx>)',
+  JSON.stringify({ assetImg, assetDoc, assetAudio }))
+const insertedTree = renderMarkdown(assetImg + '\n' + assetAudio + '\n' + assetDoc, { folder })
+check('inserted markdown renders as image, custom audio card and attachment card', nodesOf(insertedTree, 'img').length === 1 && walk(insertedTree).some(n => typeof n.type === 'function' && n.type.name === 'AudioPlayer') && nodesOf(insertedTree, 'a').some(a => a.props.className === 'dr-fileCard' && byClass(a, 'dr-fileName')[0]?.children.includes('计算机网络平时作业.docx')))
+check('pasted screenshots get a timestamped name with extension from MIME type', /^粘贴-\d{8}-\d{6}\.png$/.test(pastedFileName({ type: 'image/png', name: 'image.png' })) && /^粘贴-\d{8}-\d{6}\.jpg$/.test(pastedFileName({ type: 'image/jpeg', name: 'whatever' })) && /^粘贴-\d{8}-\d{6}\.dat$/.test(pastedFileName({ type: '', name: 'clip.dat' })), pastedFileName({ type: 'image/png', name: 'image.png' }))
+
+const taskTree = renderMarkdown('- [ ] 写主持稿\n- [x] 录完音\n- 普通条目', { folder })
+const taskItems = nodesOf(taskTree, 'li')
+check('todo lines render as checkbox-style tasks with done state; normal bullets stay normal',
+  taskItems.length === 3 &&
+  taskItems[0].props.className === 'dr-task' && byClass(taskItems[0], 'dr-taskBox')[0]?.children.includes('') && byClass(taskItems[0], 'dr-taskText')[0]?.children.includes('写主持稿') &&
+  taskItems[1].props.className === 'dr-task dr-taskDone' && byClass(taskItems[1], 'dr-taskBoxDone')[0]?.children.includes('✓') && byClass(taskItems[1], 'dr-taskTextDone')[0]?.children.includes('录完音') &&
+  taskItems[2].props.className === undefined && taskItems[2].children.includes('普通条目'),
+  JSON.stringify(taskItems.map(li => ({ cls: li.props.className, kids: li.children }))))
 
 console.log(failures === 0 ? '\n阅读态渲染测试全部通过' : `\n失败 ${failures} 项`)
 if (failures > 0) process.exitCode = 1

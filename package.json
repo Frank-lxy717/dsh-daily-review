@@ -1,6 +1,6 @@
 {
   "name": "dsh-daily-review",
-  "version": "1.3.0",
+  "version": "1.4.0",
   "private": true,
   "type": "module",
   "description": "Local-first daily review (日精进) archive for DeepSeek Harness: folders with per-folder section templates, date navigation, search, and agent tools over plain Markdown files.",

@@ -27,6 +27,9 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 /** Hidden metadata directory inside the archive root. */
 const META_DIR = '.daily-review'
 
+/** Hidden folder holding files imported through the editor (drag / paste / picker). Leading dot keeps it out of the folder list. */
+const ASSETS_DIR = '.assets'
+
 /**
  * Route prefix claimed on the loopback web server.
  *
@@ -1061,6 +1064,81 @@ const MEDIA_TYPES = {
 /** Largest local media file the reader will stream into the page. */
 const MAX_MEDIA_BYTES = 1024 * 1024 * 1024
 
+/** Largest file the editor will import into the archive in one upload. */
+const MAX_UPLOAD_BYTES = 256 * 1024 * 1024
+
+/** Windows-safe, collision-free-ish display name for an imported file. Never contains path separators. */
+function sanitizeAssetName(raw) {
+  let value = String(raw ?? '')
+    .replace(/[\u0000-\u001f\u007f]/g, ' ')
+    .replace(/[\\/:*?"<>|#%]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+  value = value.replace(/^[.\s]+/g, '').replace(/[.\s]+$/g, '')
+  if (value === '') return 'file'
+  let ext = path.extname(value)
+  let base = ext === '' ? value : value.slice(0, value.length - ext.length)
+  if (!/^\.[A-Za-z0-9]{1,12}$/.test(ext)) {
+    ext = ''
+    base = value
+  }
+  base = base.trim()
+  if (base === '') base = 'file'
+  if (base.length > 80) base = base.slice(0, 80).trim() || 'file'
+  if (/^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/i.test(base)) base = '_' + base
+  return base + ext
+}
+
+/** Read a raw binary request body into memory, with a hard size ceiling. */
+async function readBinaryBody(req, limit) {
+  const chunks = []
+  let size = 0
+  for await (const chunk of req) {
+    const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
+    size += buffer.length
+    if (size > limit) {
+      throw new ArchiveError(`文件太大了，单个文件最多 ${Math.floor(limit / 1024 / 1024)} MB。`, 'file-too-large')
+    }
+    chunks.push(buffer)
+  }
+  if (size === 0) throw new ArchiveError('文件内容是空的。', 'empty-file')
+  return Buffer.concat(chunks, size)
+}
+
+/** Write an imported file without ever overwriting an existing one: name.ext, name-2.ext, name-3.ext … */
+async function writeUniqueAsset(dir, fileName, buffer) {
+  const ext = path.extname(fileName)
+  const base = ext === '' ? fileName : fileName.slice(0, fileName.length - ext.length)
+  for (let attempt = 1; attempt <= 2000; attempt += 1) {
+    const candidate = attempt === 1 ? fileName : `${base}-${attempt}${ext}`
+    try {
+      await fs.writeFile(path.join(dir, candidate), buffer, { flag: 'wx' })
+      return candidate
+    } catch (error) {
+      if (error !== null && typeof error === 'object' && error.code === 'EEXIST') continue
+      throw error
+    }
+  }
+  throw new ArchiveError('同名文件太多了，改个名字再试。', 'name-collision')
+}
+
+/** POST assets/upload?name=…&date=YYYY-MM-DD (raw binary body) → save under <root>/.assets/<date>/ and return the relative markdown path. */
+async function handleAssetUpload(req, res, rootDir, query) {
+  const buffer = await readBinaryBody(req, MAX_UPLOAD_BYTES)
+  const safeName = sanitizeAssetName(query.name)
+  const dateFolder = isDateKey(query.date) ? query.date : dateKey()
+  const dir = path.join(rootDir, ASSETS_DIR, dateFolder)
+  await fs.mkdir(dir, { recursive: true })
+  const savedName = await writeUniqueAsset(dir, safeName, buffer)
+  sendJson(res, 200, {
+    ok: true,
+    name: savedName,
+    dir: dateFolder,
+    path: `../${ASSETS_DIR}/${dateFolder}/${savedName}`,
+    size: buffer.length,
+  })
+}
+
 /** Resolve a markdown destination (absolute, file://, or relative to the entry's folder). */
 function resolveLocalCandidate(value, rootDir, folder) {
   if (path.isAbsolute(value)) return path.normalize(value)
@@ -1363,6 +1441,10 @@ function createApiHandler(archive) {
       }
 
       if (method === 'POST') {
+        if (action === 'assets/upload') {
+          await handleAssetUpload(req, res, archive.root, query)
+          return
+        }
         const body = await readJsonBody(req)
         switch (action) {
           case 'folders/create':
